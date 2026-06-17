@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Your Monthly Statement</title>
+  <style>
+    *,
+    *:before,
+    *:after { box-sizing: border-box; }
+
+    .container {
+      max-width: 500px;
+      margin: 0 auto;
+      font-size: 14px;
+      border: 1px solid #ddd;
+      box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+      border-radius: 5px;
+      background-color: #fff;
+      overflow: hidden;
+    }
+
+    header {
+      background-color: #E7C615;
+      text-align: center;
+      padding: 30px 0;
+    }
+
+    .content {
+      padding: 25px 20px;
+    }
+
+    .footer {
+      background-color: #E7C615;
+      text-align: center;
+      padding: 20px 0;
+    }
+
+    .footer img, .birthday-emoji {
+      vertical-align: middle;
+    }
+
+    .text-primary { color: #685905; }
+    .subject { font-weight: bolder; font-size: 18px; }
+
+    h5, h6, p, ul, li {
+      margin: 0;
+    }
+
+    ul {
+      list-style-type: none;
+      padding: 0;
+    }
+
+    .fw-bold { font-weight: bold; }
+
+    .highlight-box {
+      background-color: #f8f1d3;
+      border: 1px solid #E7C615;
+      border-radius: 5px;
+      padding: 15px;
+      margin: 20px 0;
+    }
+
+    .key-figure {
+      font-size: 15px;
+      margin-bottom: 8px;
+    }
+
+    .key-figure span {
+      font-weight: bold;
+      color: #685905;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <img src="https://api.growthspringers.com/img/logo1.png" alt="GrowthSpring Logo"/>
+    </header>
+
+    <div class="content">
+      <p class="mb-4 fw-light">Dear <%= user_first_name %>,</p>
+
+      <h3 class="subject text-primary">Your Monthly Statement – <%= asOfDate.toLocaleString('default', { month: 'long', year: 'numeric' }) %></h3>
+
+      <p class="mb-4">
+        Here is a summary of your account as of <strong><%= asOfDate.toISOString().split('T')[0] %></strong>.
+      </p>
+
+      <!-- Key Figures -->
+      <div class="highlight-box">
+        <div class="key-figure">Total Worth: <span>UGX <%= Math.round(totalWorth).toLocaleString() %></span></div>
+        <div class="key-figure">Total Earnings for the Year: <span>UGX <%= Math.round(totalEarningsThisYear).toLocaleString() %></span></div>
+        <div class="key-figure">Total Ongoing Loans (with interest): <span>UGX <%= Math.round(totalLoansWithUnpaidInterest).toLocaleString() %></span></div>
+      </div>
+
+      <p class="mb-5">
+        The <strong>full detailed statement</strong> including earnings breakdown, 
+        loan details, and rankings is attached as a PDF.
+      </p>
+
+      <p>If you have any questions, please reach out to us.</p>
+
+      <p>Greetings,</p>
+      <h3 class="text-primary">Treasury Dept | GrowthSpring</h3>
+    </div>
+
+    <footer class="footer">
+      <img src="https://api.growthspringers.com/img/logo2.png" alt="GrowthSpring Logo"/>
+      <span>there when you need us ...</span>
+    </footer>
+  </div>
+</body>
+</html>

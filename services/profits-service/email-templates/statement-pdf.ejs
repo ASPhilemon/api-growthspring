@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>GrowthSpring Savings Club - Statement</title>
+  <style>
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: 'Inter', Arial, sans-serif;
+      font-size: 15px;
+      line-height: 1.5;
+      color: #222;
+    }
+
+    @page { size: A4; margin: 20mm 18mm; }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 3px solid #E7C615;
+      padding-bottom: 15px;
+      margin-bottom: 20px;
+    }
+
+    body {
+  font-family: "Inter", Arial, Helvetica, sans-serif;
+         }
+
+    .logo { height: 38px; }
+
+    .month-year { font-size: 19px; font-weight: 600; color: #685905; }
+    .word { font-size: 19px; font-weight: 600; color: #1a2a44; }
+
+    h1 {
+      font-size: 24px;
+      font-weight: 700;
+      margin: 25px 0 18px 0;
+      color: #1a2a44;
+      text-align: center;
+    }
+
+    .member-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 25px;
+      padding-bottom: 12px;
+    }
+
+    .field { font-size: 17px; font-weight: 600; color: #1a2a44; }
+    .value { font-size: 17px; font-weight: 600; color: #685905; }
+
+    .section-title {
+      font-size: 18px;
+      font-weight: 700;
+      margin: 28px 0 10px 0;
+      color: #1a2a44;
+      border-bottom: 2px solid #E7C615;
+      padding-bottom: 6px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 25px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+    }
+
+    th, td {
+      padding: 13px 16px;
+      text-align: left;
+      border-bottom: 1px solid #e0e0e0;
+    }
+
+    th {
+      background-color: #1a2a44;
+      color: white;
+      font-weight: 600;
+      font-size: 15px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    td { font-size: 15px; color: #222; }
+
+    /* Force consistent column widths across both tables */
+    table {
+      width: 100%;
+      table-layout: fixed;           /* This is the key */
+    }
+
+    table th:first-child,
+    table td:first-child {
+      width: 58%;                    /* Label column */
+    }
+
+    table td.amount {
+      width: 42%;                    /* Value column - SAME in both tables */
+      text-align: right;
+    }
+
+    tr:nth-child(even) { background-color: #f8f4eb; }
+
+    .highlight-box {
+      background-color: #fff9e6;
+      border: 3px solid #E7C615;
+      border-radius: 8px;
+      padding: 20px;
+      margin: 22px 0;
+      font-size: 18px;
+      font-weight: 700;
+      text-align: center;
+      color: #1a2a44;
+    }
+
+    .disclaimer {
+      background-color: #fff9e6;
+      border: 1px solid #E7C615;
+      border-radius: 6px;
+      padding: 16px;
+      font-size: 13.5px;
+      line-height: 1.45;
+      margin-top: 15px;
+      color: #444;
+    }
+
+    .footer {
+      position: fixed;
+      bottom: 18mm;
+      left: 18mm;
+      right: 18mm;
+      text-align: right;
+      font-size: 13px;
+      color: #555;
+    }
+
+    .amount { text-align: right; font-weight: 500; }
+    .rank { text-align: center; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <img src="https://api.growthspringers.com/img/logo1.png" alt="GrowthSpring Logo" class="logo">
+      <div class="month-year"><span class="word"> Statement — </span><%= asOfMonthYear %></div>
+    </header>
+
+    <!-- Member name + years in club -->
+    <div class="member-header">
+      <div class="field">Name: <span class="value"><%= memberFullName %></span></div>
+      <div class="field">Years in Club: <span class="value"><%= yearsInClub %></span></div>
+    </div>
+
+    <!-- Page 1: Deposits + Loans only -->
+    <!-- Deposits -->
+    <div class="section-title">Deposits</div>
+    <div class="highlight-box">
+      Total deposits for the year — UGX <%= totalDepositsThisYear.toLocaleString('en-US') %>
+    </div>
+    <table>
+      <tr><th>Member worth</th><td class="amount">UGX <%= Math.round(totalWorth).toLocaleString('en-US') %></td></tr>
+      <tr><th>Total deposits this month</th><td class="amount">UGX <%= Math.round(totalDepositsThisMonth).toLocaleString('en-US') %></td></tr>
+      <tr><th>Rank by worth</th><td class="amount"><%= rankByWorth %></td></tr>
+      <tr><th>Months with at least one deposit</th><td class="amount"><%= monthsWithDeposit %></td></tr>
+    </table>
+
+    <!-- Loans -->
+    <div class="section-title">Loans</div>
+    <div class="highlight-box">
+      Total loans taken for the year — UGX <%= Math.round(totalLoansTakenThisYear).toLocaleString('en-US') %>
+    </div>
+    <table>
+      <tr><th>Total loans Ongoing</th><td class="amount">UGX <%= Math.round(totalLoansWithUnpaidInterest).toLocaleString('en-US') %></td></tr>
+      <tr><th>Total loans Overdue</th><td class="amount">UGX <%= Math.round(totalOverdueLoansWithInterest).toLocaleString('en-US') %></td></tr>
+      <tr><th>Loans taken this month</th><td class="amount">UGX <%= Math.round(monthlyLoansTakenWithInterest).toLocaleString('en-US') %></td></tr>
+      <tr><th>Loan repayment status</th><td class="amount"><%= loanRepaymentStatus || 'Excellent' %></td></tr>
+      <tr><th>Loan limit</th><td class="amount">UGX <%= loanLimit ? Math.round(loanLimit).toLocaleString('en-US') : '—' %></td></tr>
+    </table>
+
+    <div style="text-align: right; margin-top: 30px; font-size: 13px; color: #555;">
+      Page 1 of 2
+    </div>
+    <!-- Page 2 starts here automatically because of content length -->
+  </div>
+
+  <!-- Page 2: Earnings only -->
+  <div class="page">
+    <header>
+      <img src="https://api.growthspringers.com/img/logo1.png" alt="GrowthSpring Logo" class="logo">
+      <div class="month-year"><span class="word"> Statement — </span><%= asOfMonthYear %></div>
+    </header>
+
+    <!-- Earnings -->
+    <div class="section-title">Earnings</div>
+    <div class="highlight-box">
+      Total earnings for the year — UGX <%= Math.round(totalEarningsThisYear).toLocaleString('en-US') %>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 42%;">Month</th>
+          <th style="text-align: right;">Amount</th>
+          <th style="text-align: center; width: 90px;">Rank</th>
+        </tr>
+      </thead>
+      <tbody>
+        <% monthlyEarnings.forEach(item => { %>
+          <tr>
+            <td><%= item.month %></td>
+            <td class="amount">UGX <%= Math.round(item.amount).toLocaleString('en-US') %></td>
+            <td class="rank"><%= item.rank %><%= ['st','nd','rd'][item.rank-1] || 'th' %></td>
+          </tr>
+        <% }) %>
+      </tbody>
+    </table>
+
+    <div class="disclaimer">
+      Earnings are based on interest charged and not interest received, and therefore do not take into account any defaulting that may happen. The final figure distributed at the end of the year may differ from the figures displayed here.
+    </div>
+
+    <div style="text-align: center; margin-top: 40px; font-size: 15px; color: #685905; font-weight: 600;">
+      There when you need us...
+    </div>
+
+    <div style="text-align: right; margin-top: 30px; font-size: 13px; color: #555;">
+      Page 2 of 2
+    </div>
+
+  </div>
+</body>
+</html>

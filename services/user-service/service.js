@@ -63,20 +63,10 @@ export async function changeUserDashboardAppearance(userId, layOut, color) {
   await appearance.save();
 }
 
-
-export async function getUserDashboard(userId){
-  const currentYear = DateUtil.getToday().getFullYear();
-  const year = currentYear;
-  const status = "Ongoing"
-  const pagination = { page: 1, perPage: 100000 }; 
-  const sort = { field: "date", order: -1 };
-
-  // pagination-utils.js (or near your dashboard code)
-const MAX_PER_PAGE = 100; // must match your Joi/schema cap
-
-async function fetchAllDeposits(filter = {}, sort = { field: "date", order: -1 }) {
+export async function fetchAllDeposits(filter = {}, sort = { field: "date", order: -1 }) {
   let page = 1;
   const all = [];
+  const MAX_PER_PAGE = 100;
 
   while (true) {
     const chunk = await DepositServiceManager.getDeposits(filter, sort, { page, perPage: MAX_PER_PAGE });
@@ -93,6 +83,12 @@ async function fetchAllDeposits(filter = {}, sort = { field: "date", order: -1 }
   return all;
 }
 
+export async function getUserDashboard(userId){
+  const currentYear = DateUtil.getToday().getFullYear();
+  const year = currentYear;
+  const status = "Ongoing"
+  const pagination = { page: 1, perPage: 100000 }; 
+  const sort = { field: "date", order: -1 };
 
   const filter1 = {userId};
   const filter2 = {}//All records for all members
@@ -500,7 +496,7 @@ function meanRoiForMemberYears(yearRates, memberUnits) {
     // discounts not fetched above -> return empty array for now
     discounts: []
   };
-
+//console.log(response);
   return response;
 }
 
@@ -735,28 +731,11 @@ export async function getAdminDashboard(userId) {
   const filterAll = {};
   const pagination = { page: 1, perPage: 100000 }; 
   const sort = { field: "date", order: -1 };
-
-const MAX_PER_PAGE = 100; 
-
-async function fetchAllDeposits(filter = {}, sort = { field: "date", order: -1 }) {
-  let page = 1;
-  const all = [];
-
-  while (true) {
-    const chunk = await DepositServiceManager.getDeposits(filter, sort, { page, perPage: MAX_PER_PAGE });
-    if (!chunk || chunk.length === 0) break;
-
-    all.push(...chunk);
-
-    // last page when we got fewer than the cap
-    if (chunk.length < MAX_PER_PAGE) break;
-
-    page += 1;
-  }
-
-  return all;
-}
-
+  /*const data = await EarningsServiceManager.getMemberStatementData({
+    asOfDate: "2026-05-31",
+    clubMonthlyEarnings: [ { month: "2026-01", amount: 916077 }, { month: "2026-02", amount: 1035470 }, { month: "2026-03", amount: 1329927 }, { month: "2026-04", amount: 1412061 }, { month: "2026-05", amount: 1514225.58 } ]   // provided by caller
+  });*/
+  
   const [
     allDeposits,
     allLoans,
@@ -1041,8 +1020,13 @@ const usersById = Object.fromEntries(
 
 // Now pass the map into the builder (see updated builder below)
 const adminLoans = await buildMemberLoanRecords(allLoans, { usersById }, formatDate);
+const range = makeInclusiveUtcRange(2026, 0, 1, 2026, 4, 31);
 
-
+function makeInclusiveUtcRange(y1, m1, d1, y2, m2, d2) {
+  const start = new Date(Date.UTC(y1, m1, d1));
+  const endExclusive = new Date(Date.UTC(y2, m2, d2 + 1)); // next day at 00:00Z
+  return { start, endExclusive };
+}
   // Build response
   const response = {
     adminOverview: {
@@ -1059,6 +1043,25 @@ const adminLoans = await buildMemberLoanRecords(allLoans, { usersById }, formatD
     cashLocations: cashLocations,
     clubFundAnnualSummaries: await AdminServiceManager.toAnnualSummariesForFrontend()
   };
+  //const profits = await EarningsServiceManager.previewAnnualProfitDistribution(2025, 2542275);
+  //const depositrecords = await AdminServiceManager.demoDepositAnalyticsLogging(range);
+  //const loanrecords = await AdminServiceManager.demoLoanAnalyticsLogging();
+  /*const total = await EarningsServiceManager.getMonthlyLoanInterestReport({
+    periodStart: new Date(2026,0,1),
+    periodEnd: new Date(2026,4,31),
+    asOfDate: new Date(),
+    minLoanStartDate: new Date(2024,0,1),
+    skipLoanIds: [],
+  });*/
+  const utilizationRecords =
+  await AdminServiceManager.demoSavingsLoanUtilizationLogging({
+    asOfDate: new Date(),
+    debugSavingsWalkback: true,
+  });
 
+
+  //console.log(total);
   return response;
 }
+
+

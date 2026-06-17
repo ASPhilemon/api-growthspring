@@ -266,7 +266,7 @@ function calculateTotalMonthsDue(startDate, endDate) {
   } else if (daysIntoMonth > CONSTANTS.GRACE_PERIOD_DAYS) {
     // If days into month exceeds grace period, count it as an additional month
     months += 1;
-  }
+  } 
   return months;
 }
 
@@ -870,20 +870,62 @@ export function calculateStandardLoanPrincipalPaid(paymentAmount, totalInterestD
 }
 
 /**
- * Calculates the total unpaid/due interest on a loan.
- * @param {number} amount - The amount for which interest is calculated.
- * @param {Date} startDate - The date from which interest is calculated.
- * @param {Date} dueDate - The date up to which interest is calculated.
- * @returns {number} The total interest due.
+ * Calculates the total compound interest due on a loan principal.
+ *
+ * Business rules implemented:
+ * - Interest accrues monthly using compound formula: amount * (1 + MONTHLY_LENDING_RATE)^monthsDue - amount
+ * - Uses a fixed 30-day month approximation + 7-day grace period on both ends of the timeline.
+ * - Grace period (7 days): A payment made within the first 7 days of a new month is treated as
+ *   if it was paid at the *end of the previous month*. It does NOT cover the current partial month.
+ * - Special rule for the very first month of the loan: it is always counted as covered (even if
+ *   the first payment falls within the 7-day grace window).
+ * - If no payments have ever been made (payments == 0), interest is charged for the full period
+ *   from loanStartDate to dueDate, with a guaranteed minimum of 1 month.
+ * - Interest is never negative (clamped at 0).
+ *
+ * @param {number} payments - Total payments made so far (0 means no payments ever received)
+ * @param {number} amount - Original loan principal
+ * @param {Date|string} lastPaymentDate - Date of the most recent payment
+ * @param {Date|string} loanStartDate - Date the loan was disbursed
+ * @param {Date|string} dueDate - Current due date for which interest is being calculated
+ * @returns {number} Total interest amount due (≥ 0)
  */
 function calculateTotalInterestDueAmount(payments, amount, lastPaymentDate, loanStartDate, dueDate) {
-  let totalMonthsDue = payments == 0 ? calculateTotalMonthsDue(loanStartDate, dueDate) : calculateTotalMonthsDue(loanStartDate, dueDate) - calculateTotalMonthsDue(loanStartDate, lastPaymentDate);
-  if (totalMonthsDue == 0 && payments == 0) {
+  // Step 1: Calculate how many months have already been covered by the last payment
+  // (using the same 30-day + grace logic as calculateTotalMonthsDue, except for the
+  // special first-month rule)
+  const daysSinceStart = Math.max(0, getDaysDifference(loanStartDate, lastPaymentDate));
+  let monthsCovered = Math.floor(daysSinceStart / CONSTANTS.ONE_MONTH_DAYS);
+  const daysIntoCurrentMonth = daysSinceStart % CONSTANTS.ONE_MONTH_DAYS;
+
+  // Grace-period logic (simplified and equivalent to original):
+  // - Always count the partial month as a full month UNLESS we are past the first month
+  //   AND the payment was made within the 7-day grace window.
+  if (daysIntoCurrentMonth > CONSTANTS.GRACE_PERIOD_DAYS || monthsCovered === 0) {
+    monthsCovered += 1;
+  }
+
+  // Step 2: Calculate total months from loan start to current due date (includes its own grace logic)
+  const fullMonthsToDueDate = calculateTotalMonthsDue(loanStartDate, dueDate);
+
+  // Step 3: Determine how many months are still uncovered and therefore accrue interest
+  let totalMonthsDue = (payments === 0)
+    ? fullMonthsToDueDate
+    : fullMonthsToDueDate - monthsCovered;
+
+  // Minimum of 1 month interest when no payments have ever been made
+  if (totalMonthsDue === 0 && payments === 0) {
     totalMonthsDue = 1;
   }
-  let totalAmount = amount * Math.pow((1 + CONSTANTS.MONTHLY_LENDING_RATE), totalMonthsDue);
-  return Math.max(0, totalAmount - amount);
 
+  // Guard against negative months (e.g. if last payment is after dueDate)
+  totalMonthsDue = Math.max(0, totalMonthsDue);
+
+  // Step 4: Compound interest calculation
+  const totalAmountOwed = amount * Math.pow((1 + CONSTANTS.MONTHLY_LENDING_RATE), totalMonthsDue);
+  const interestDue = totalAmountOwed - amount;
+
+  return Math.max(0, interestDue);
 }
 
 /**
