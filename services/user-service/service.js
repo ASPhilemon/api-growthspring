@@ -731,10 +731,10 @@ export async function getAdminDashboard(userId) {
   const filterAll = {};
   const pagination = { page: 1, perPage: 100000 }; 
   const sort = { field: "date", order: -1 };
-  /*const data = await EarningsServiceManager.getMemberStatementData({
-    asOfDate: "2026-05-31",
-    clubMonthlyEarnings: [ { month: "2026-01", amount: 916077 }, { month: "2026-02", amount: 1035470 }, { month: "2026-03", amount: 1329927 }, { month: "2026-04", amount: 1412061 }, { month: "2026-05", amount: 1514225.58 } ]   // provided by caller
-  });*/
+  const data = await EarningsServiceManager.getMemberStatementData({
+    asOfDate: "2026-06-30",
+    clubMonthlyEarnings: [ { month: "2026-01", amount: 916077 }, { month: "2026-02", amount: 1035470 }, { month: "2026-03", amount: 1329927 }, { month: "2026-04", amount: 1412061 }, { month: "2026-05", amount: 1514225.58 }, { month: "2026-06", amount: 1373032.66 } ]   // provided by caller
+  });
   
   const [
     allDeposits,
@@ -1048,16 +1048,16 @@ function makeInclusiveUtcRange(y1, m1, d1, y2, m2, d2) {
   //const loanrecords = await AdminServiceManager.demoLoanAnalyticsLogging();
   /*const total = await EarningsServiceManager.getMonthlyLoanInterestReport({
     periodStart: new Date(2026,0,1),
-    periodEnd: new Date(2026,4,31),
+    periodEnd: new Date(2026,5,30),
     asOfDate: new Date(),
     minLoanStartDate: new Date(2024,0,1),
     skipLoanIds: [],
-  });*/
-  const utilizationRecords =
+  });
+  /*const utilizationRecords =
   await AdminServiceManager.demoSavingsLoanUtilizationLogging({
     asOfDate: new Date(),
     debugSavingsWalkback: true,
-  });
+  });*/
 
 
   //console.log(total);

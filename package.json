@@ -19,6 +19,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@google/genai": "^2.11.0",
     "@simplewebauthn/server": "^13.1.1",
     "bcryptjs": "^3.0.2",
     "cookie-parser": "^1.4.7",
@@ -35,9 +36,11 @@
     "mongoose": "^8.14.3",
     "multer": "^2.0.2",
     "nodemailer": "^7.0.3",
+    "openai": "^6.46.0",
     "path": "^0.12.7",
     "puppeteer": "^24.40.0",
     "uuid": "^11.1.0",
+    "zod": "^4.4.3",
     "zxcvbn": "^4.4.2"
   },
   "devDependencies": {
