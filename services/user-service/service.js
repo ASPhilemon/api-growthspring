@@ -32,8 +32,9 @@ import * as AdminServiceManager from "../admin-service/service.js";
 import * as Schemas from "./schemas.js"
 
 export async function getUsers(){
-  const users = await DB.query(User.find())
-  return users
+  return await DB.query(
+    User.find({ isActive: true })
+  )
 }
 
 export async function getUserById(userId){
@@ -731,10 +732,10 @@ export async function getAdminDashboard(userId) {
   const filterAll = {};
   const pagination = { page: 1, perPage: 100000 }; 
   const sort = { field: "date", order: -1 };
-  const data = await EarningsServiceManager.getMemberStatementData({
-    asOfDate: "2026-06-30",
-    clubMonthlyEarnings: [ { month: "2026-01", amount: 916077 }, { month: "2026-02", amount: 1035470 }, { month: "2026-03", amount: 1329927 }, { month: "2026-04", amount: 1412061 }, { month: "2026-05", amount: 1514225.58 }, { month: "2026-06", amount: 1373032.66 } ]   // provided by caller
-  });
+  /*const data = await EarningsServiceManager.getMemberStatementData({
+    asOfDate: "2026-11-30",
+    clubMonthlyEarnings: [ { month: "2026-01", amount: 916077 }, { month: "2026-02", amount: 1035470 }, { month: "2026-03", amount: 1329927 }, { month: "2026-04", amount: 1412061 }, { month: "2026-05", amount: 1514225.58 }, { month: "2026-06", amount: 1373032.66 }, { month: "2026-07", amount: 1416906 }, { month: "2026-08", amount: 1214391 }, { month: "2026-09", amount: 1368195 }, { month: "2026-10", amount: 1415380 }, { month: "2026-11", amount: 1493776 } ]   // provided by caller
+  });*/
   
   const [
     allDeposits,
@@ -1020,7 +1021,7 @@ const usersById = Object.fromEntries(
 
 // Now pass the map into the builder (see updated builder below)
 const adminLoans = await buildMemberLoanRecords(allLoans, { usersById }, formatDate);
-const range = makeInclusiveUtcRange(2026, 0, 1, 2026, 4, 31);
+const range = makeInclusiveUtcRange(2026, 0, 1, 2026, 10, 30);
 
 function makeInclusiveUtcRange(y1, m1, d1, y2, m2, d2) {
   const start = new Date(Date.UTC(y1, m1, d1));
@@ -1048,10 +1049,10 @@ function makeInclusiveUtcRange(y1, m1, d1, y2, m2, d2) {
   //const loanrecords = await AdminServiceManager.demoLoanAnalyticsLogging();
   /*const total = await EarningsServiceManager.getMonthlyLoanInterestReport({
     periodStart: new Date(2026,0,1),
-    periodEnd: new Date(2026,5,30),
+    periodEnd: new Date(2026,10,30),
     asOfDate: new Date(),
     minLoanStartDate: new Date(2024,0,1),
-    skipLoanIds: [],
+    skipLoanIds: ["66ac982756dc35be043f9f4d", "66ac98b356dc35be043f9ff5", "66ac985256dc35be043f9fa1", "66ac97f156dc35be043f9ef9", "66ac9b1d56dc35be043fa08e"],
   });
   /*const utilizationRecords =
   await AdminServiceManager.demoSavingsLoanUtilizationLogging({
@@ -1059,9 +1060,785 @@ function makeInclusiveUtcRange(y1, m1, d1, y2, m2, d2) {
     debugSavingsWalkback: true,
   });*/
 
+  /*const report =
+  await EarningsServiceManager.getMonthlyLoanInterestPaidReport({
+    reportYear: 2026,
 
+    periodStart:
+      new Date(2026, 0, 1),
+
+    periodEnd:
+      new Date(2026, 11, 30),
+
+    asOfDate:
+      new Date(),
+
+    minLoanStartDate:
+      new Date(2024, 0, 1),
+
+    skipLoanIds: [
+      "66ac982756dc35be043f9f4d",
+      "66ac98b356dc35be043f9ff5"
+    ],
+
+    skipStartDateFrom:
+      null,
+
+    skipStartDateTo:
+      null
+  });*/
+
+const report =
+  await EarningsServiceManager.getMonthlyLoanInterestChargedReport({
+
+    reportYear: 2026,
+
+    periodStart: new Date(2026, 0, 1),
+
+    periodEnd: new Date(2026, 11, 31),
+
+    minLoanStartDate: new Date(2025, 0, 1),
+
+    skipLoanIds: [],
+
+    activeMembersOnly: true,
+
+    includeCapitalizedInterest: false
+  });
+
+const loanPaymentsReport = await getOngoingLoansPrincipalReport(); 
+//console.log(loanPaymentsReport); 
+/*console.log("HR REPORT: Starting...");
+
+const hrReport = await getHRMemberFollowUpReport();
+
+console.log("HR REPORT: Completed", {
+  generatedAt: hrReport.generatedAt,
+  membersNotSaving: hrReport.membersNotSaving.length,
+  membersNotPayingLoans: hrReport.membersNotPayingLoans.length,
+  warnings: hrReport.warnings.length,
+});
+
+console.log("\nMEMBERS NOT SAVING");
+
+console.table(
+  hrReport.membersNotSaving.map(
+    ([memberName, lastSavingDate, monthsWithoutSaving]) => ({
+      memberName,
+      lastSavingDate: lastSavingDate || "Never saved",
+      monthsWithoutSaving,
+    })
+  )
+);
+
+console.log("\nMEMBERS NOT PAYING LOANS");
+
+console.table(
+  hrReport.membersNotPayingLoans.map(
+    ([
+      memberName,
+      totalOutstandingDebt,
+      lastPaymentDate,
+      monthsWithoutAnyPayment,
+    ]) => ({
+      memberName,
+      totalOutstandingDebt,
+      lastPaymentDate: lastPaymentDate || "Never paid",
+      monthsWithoutAnyPayment,
+    })
+  )
+);
+
+if (hrReport.warnings.length > 0) {
+  console.warn("\nHR REPORT WARNINGS");
+  console.table(hrReport.warnings);
+}*/
   //console.log(total);
   return response;
 }
 
+export async function getOngoingLoansPrincipalReport() {
+  const members = new Map();
+  const perPage = 100;
+  let page = 1;
 
+  while (true) {
+    const batch = await LoansServiceManager.getLoans({
+      status: "Ongoing",
+      sort: {
+        field: "_id",
+        order: 1,
+      },
+      pagination: {
+        page,
+        perPage,
+      },
+    });
+
+    for (const loan of batch) {
+      const memberId = String(loan.borrower._id || loan.borrower.id);
+      const memberName = loan.borrower.fullName || loan.borrower.name;
+
+      if (!members.has(memberId)) {
+        members.set(memberId, {
+          memberId,
+          memberName,
+          numberOfLoans: 0,
+          totalPrincipal: 0,
+          paidPrincipal: 0,
+          outstandingPrincipal: 0,
+        });
+      }
+
+      const member = members.get(memberId);
+
+      member.numberOfLoans++;
+      member.totalPrincipal += loan.amount;
+      member.outstandingPrincipal += loan.principalLeft;
+      member.paidPrincipal += loan.amount - loan.principalLeft;
+    }
+
+    if (batch.length < perPage) break;
+    page++;
+  }
+
+  return [...members.values()].sort(
+    (a, b) => b.outstandingPrincipal - a.outstandingPrincipal
+  );
+}
+
+/**
+ * Returns the values required by the two HR follow-up tables.
+ *
+ * membersNotSaving:
+ * [Member Name, Last Saving Date, Months Without Saving]
+ *
+ * membersNotPayingLoans:
+ * [Member Name, Total Outstanding Debt, Last Payment Date,
+ *  Months Without Any Payment]
+ *
+ * Defaults:
+ * - At least 3 completed months of inactivity.
+ * - Permanent and Temporary deposits count as saving.
+ * - Deposits whose source is "Profits" do not count as saving activity.
+ * - Loan inactivity considers actual positive payments across all loans.
+ * - Outstanding debt includes Ongoing and Bad Loan balances.
+ *
+ * Dates: YYYY-MM-DD, Africa/Kampala.
+ * Blank last dates mean no actual saving/payment exists.
+ *
+ * Uses current balances and points; historical reporting is not supported.
+ * Does not modify database records or write to Google Sheets.
+ */
+export async function getHRMemberFollowUpReport({
+  minimumMonths = 3,
+  savingTypes = ["Permanent", "Temporary"],
+  excludedSavingSources = ["Profits"],
+} = {}) {
+  // =========================================================
+  // VALIDATION AND HELPERS
+  // =========================================================
+
+  if (!Number.isInteger(minimumMonths) || minimumMonths < 1) {
+    throw new Error("minimumMonths must be a positive integer.");
+  }
+
+  if (
+    !Array.isArray(savingTypes) ||
+    !Array.isArray(excludedSavingSources)
+  ) {
+    throw new Error(
+      "savingTypes and excludedSavingSources must be arrays."
+    );
+  }
+
+  const now = new Date();
+
+  const dateFormatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Kampala",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+
+  function idOf(value) {
+    if (value == null) return "";
+
+    if (typeof value.toHexString === "function") {
+      return value.toHexString();
+    }
+
+    return String(value._id ?? value.id ?? value);
+  }
+
+  function money(value, label) {
+    if (
+      value == null ||
+      value === "" ||
+      !Number.isFinite(Number(value)) ||
+      Number(value) < 0
+    ) {
+      throw new Error(`Missing or invalid ${label}.`);
+    }
+
+    return Number(value);
+  }
+
+  function dateOf(value, label) {
+    const date =
+      value == null || value === ""
+        ? null
+        : new Date(value);
+
+    if (!date || Number.isNaN(date.getTime())) {
+      throw new Error(`Missing or invalid ${label}.`);
+    }
+
+    return date;
+  }
+
+  function dateKey(date) {
+    const parts = Object.fromEntries(
+      dateFormatter
+        .formatToParts(date)
+        .map(part => [part.type, part.value])
+    );
+
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  }
+
+  const today = dateKey(now);
+
+  function monthsSince(date) {
+    const [startYear, startMonth, startDay] = dateKey(date)
+      .split("-")
+      .map(Number);
+
+    const [currentYear, currentMonth, currentDay] = today
+      .split("-")
+      .map(Number);
+
+    return Math.max(
+      0,
+      (currentYear - startYear) * 12 +
+        currentMonth -
+        startMonth -
+        (currentDay < startDay ? 1 : 0)
+    );
+  }
+
+  function rememberLatest(map, memberId, date) {
+    if (!map.has(memberId) || date > map.get(memberId)) {
+      map.set(memberId, date);
+    }
+  }
+
+  // =========================================================
+  // FETCH ALL LOANS, INCLUDING ALL PAGINATED RESULTS
+  // =========================================================
+
+  async function fetchLoans() {
+    const loans = [];
+    const seen = new Set();
+
+    for (let page = 1; ; page++) {
+      const batch = await LoansServiceManager.getLoans({
+        sort: {
+          field: "_id",
+          order: 1,
+        },
+        pagination: {
+          page,
+          perPage: 100,
+        },
+      });
+
+      if (!Array.isArray(batch)) {
+        throw new Error("getLoans() did not return an array.");
+      }
+
+      if (batch.length === 0) {
+        return loans;
+      }
+
+      for (const loan of batch) {
+        const loanId = idOf(loan._id);
+
+        if (!loanId || seen.has(loanId)) {
+          throw new Error(
+            "Missing/duplicate loan ID while paging loans. Retry the report."
+          );
+        }
+
+        seen.add(loanId);
+        loans.push(loan);
+      }
+    }
+  }
+
+  const [members, deposits, loans] = await Promise.all([
+    getUsers(),
+    fetchAllDeposits({}),
+    fetchLoans(),
+  ]);
+
+  if (!Array.isArray(members) || !Array.isArray(deposits)) {
+    throw new Error(
+      "Member/deposit services did not return arrays."
+    );
+  }
+
+  const membersById = new Map(
+    members.map(member => [idOf(member._id), member])
+  );
+
+  /**
+   * Your services use both:
+   * { id, name }
+   * { _id, fullName }
+   *
+   * Resolve these references against actual member IDs.
+   */
+  function memberIdOf(reference) {
+    const matches = new Set(
+      [
+        reference?._id,
+        reference?.id,
+        reference,
+      ]
+        .filter(value => value != null)
+        .map(idOf)
+        .filter(memberId => membersById.has(memberId))
+    );
+
+    if (matches.size > 1) {
+      throw new Error(
+        "Ambiguous member reference in financial records."
+      );
+    }
+
+    return matches.values().next().value;
+  }
+
+  // =========================================================
+  // GROUP SAVING AND LOAN ACTIVITY BY MEMBER
+  // =========================================================
+
+  const lastSavings = new Map();
+  const lastPayments = new Map();
+  const openLoans = new Map();
+
+  const savingTypeSet = new Set(savingTypes);
+  const excludedSourceSet = new Set(excludedSavingSources);
+
+  for (const deposit of deposits) {
+    if (
+      !savingTypeSet.has(deposit.type) ||
+      excludedSourceSet.has(deposit.source)
+    ) {
+      continue;
+    }
+
+    if (money(deposit.amount, "deposit amount") === 0) {
+      continue;
+    }
+
+    const memberId = memberIdOf(deposit.depositor);
+
+    if (!membersById.has(memberId)) {
+      continue;
+    }
+
+    const savingDate = dateOf(
+      deposit.date,
+      `saving date for member ${memberId}`
+    );
+
+    if (savingDate <= now) {
+      rememberLatest(lastSavings, memberId, savingDate);
+    }
+  }
+
+  for (const record of loans) {
+    if (
+      !["Ongoing", "Bad Loan", "Ended"].includes(record.status)
+    ) {
+      continue;
+    }
+
+    const memberId = memberIdOf(record.borrower);
+
+    /*if (!membersById.has(memberId)) {
+      throw new Error(
+        `Borrower not found for loan ${record._id}.`
+      );
+    }*/
+
+    // Work on a copy, leaving the original loan unchanged.
+    const loan =
+      typeof record.toObject === "function"
+        ? record.toObject()
+        : { ...record };
+
+    loan.date = dateOf(
+      record.date,
+      `start date for loan ${record._id}`
+    );
+
+    if (loan.date > now) {
+      throw new Error(
+        `Loan ${record._id} has a future start date.`
+      );
+    }
+
+    if (
+      record.payments != null &&
+      !Array.isArray(record.payments)
+    ) {
+      throw new Error(
+        `Invalid payments array for loan ${record._id}.`
+      );
+    }
+
+    loan.payments = [];
+
+    let lastPayment = null;
+
+    for (const payment of record.payments ?? []) {
+      const paymentAmount = money(
+        payment.amount,
+        `payment amount for loan ${record._id}`
+      );
+
+      if (paymentAmount === 0) {
+        continue;
+      }
+
+      const paymentDate = dateOf(
+        payment.date,
+        `payment date for loan ${record._id}`
+      );
+
+// Compare calendar dates in Africa/Kampala.
+// Different times on the same day should not fail validation.
+const paymentDay = dateKey(paymentDate);
+const loanStartDay = dateKey(loan.date);
+const reportDay = dateKey(now);
+
+if (
+  paymentDay < loanStartDay ||
+  paymentDay > reportDay
+) {
+  const details = {
+    loanId: String(record._id),
+    member: membersById.get(memberId)?.fullName,
+    paymentAmount,
+    loanStartDay,
+    paymentDay,
+    reportDay,
+
+    // Include timestamps to help identify backdated records
+    // or timezone differences.
+    loanStartTimestamp: loan.date.toISOString(),
+    paymentTimestamp: paymentDate.toISOString(),
+    reportTimestamp: now.toISOString(),
+  };
+
+  console.error("HR REPORT: Payment date requires review", details);
+
+  throw new Error(
+    `Loan ${record._id}: payment dated ${paymentDay} ` +
+    `is outside ${loanStartDay} to ${reportDay}. ` +
+    `See the logged payment details.`
+  );
+}
+
+      loan.payments.push({
+        amount: paymentAmount,
+        date: paymentDate,
+      });
+
+      if (!lastPayment || paymentDate > lastPayment) {
+        lastPayment = paymentDate;
+      }
+
+      // Includes payments on loans that have since been cleared.
+      rememberLatest(
+        lastPayments,
+        memberId,
+        paymentDate
+      );
+    }
+
+    /*
+     * Your approval function initializes lastPaymentDate.
+     * Therefore, use actual payment records to determine whether
+     * a payment occurred. Fall back to the loan's approval date.
+     */
+    loan.lastPaymentDate = lastPayment ?? loan.date;
+
+    if (record.status === "Ended") {
+      continue;
+    }
+
+    loan.principalLeft = money(
+      record.principalLeft,
+      `principalLeft for loan ${record._id}`
+    );
+
+    if (loan.principalLeft === 0) {
+      continue;
+    }
+
+    if (!openLoans.has(memberId)) {
+      openLoans.set(memberId, []);
+    }
+
+    openLoans.get(memberId).push(loan);
+  }
+
+  // =========================================================
+  // BUILD THE TWO REPORT TABLES
+  // =========================================================
+
+  const membersNotSaving = [];
+  const membersNotPayingLoans = [];
+  const warnings = [];
+
+  for (const member of members) {
+    const memberId = idOf(member._id);
+    const memberName = member.fullName;
+
+    if (!memberName) {
+      throw new Error(
+        `Missing fullName for member ${memberId}.`
+      );
+    }
+
+    // -------------------------------------------------------
+    // MEMBERS NOT SAVING
+    // -------------------------------------------------------
+
+    const lastSaving = lastSavings.get(memberId);
+
+    let savingStart = lastSaving;
+
+    // For members who have never saved, count from joining.
+    if (!savingStart) {
+      try {
+        savingStart = dateOf(
+          member.membershipDate,
+          `membershipDate for ${memberName}`
+        );
+      } catch (error) {
+        warnings.push(
+          `${error.message} Cannot determine saving inactivity.`
+        );
+      }
+    }
+
+    if (
+      savingStart &&
+      monthsSince(savingStart) >= minimumMonths
+    ) {
+      membersNotSaving.push([
+        memberName,
+        lastSaving ? dateKey(lastSaving) : "",
+        monthsSince(savingStart),
+      ]);
+    }
+
+    // -------------------------------------------------------
+    // MEMBERS NOT PAYING LOANS
+    // -------------------------------------------------------
+
+    const memberLoans = openLoans.get(memberId) ?? [];
+
+    if (memberLoans.length === 0) {
+      continue;
+    }
+
+    // Stable oldest-loan-first ordering.
+    memberLoans.sort(
+      (a, b) =>
+        a.date - b.date ||
+        idOf(a._id).localeCompare(idOf(b._id))
+    );
+
+    const lastPayment = lastPayments.get(memberId);
+
+    /*
+     * If the last payment was on an old, settled loan before
+     * the current outstanding loans began, start the inactivity
+     * period from the earliest current loan's approval date.
+     */
+    const inactivityStart =
+      lastPayment && lastPayment > memberLoans[0].date
+        ? lastPayment
+        : memberLoans[0].date;
+
+    const monthsWithoutPayment = monthsSince(
+      inactivityStart
+    );
+
+    if (monthsWithoutPayment < minimumMonths) {
+      continue;
+    }
+
+    let totalDebt = 0;
+
+    let availablePoints = money(
+      member.points ?? 0,
+      `points for ${memberName}`
+    );
+
+    let reservedTempUnits = 0;
+
+    for (const loan of memberLoans) {
+      let interest;
+
+      if (loan.type === "Standard") {
+        const metrics =
+          LoansServiceManager.calculateCashInterestDueAmount(
+            loan,
+            now,
+            availablePoints
+          );
+
+        interest = money(
+          metrics.totalInterestDue,
+          `interest for loan ${loan._id}`
+        );
+
+        const coveredByPoints = money(
+          metrics.pointsInterestDue,
+          `points interest for loan ${loan._id}`
+        );
+
+        /*
+         * Reserve points in memory so the same member's points
+         * are not counted repeatedly across multiple loans.
+         */
+        if (coveredByPoints > 0) {
+          const pointValue = money(
+            CONSTANTS.POINTS_VALUE_PER_UNIT,
+            "point value"
+          );
+
+          if (pointValue === 0) {
+            throw new Error(
+              "Point value must be greater than zero."
+            );
+          }
+
+          availablePoints = Math.max(
+            0,
+            availablePoints -
+              coveredByPoints / pointValue
+          );
+        }
+      } else if (loan.type === "Interest-Free") {
+        const temp = member.temporaryInvestment;
+
+        if (!temp) {
+          throw new Error(
+            `Missing temporaryInvestment for ${memberName}.`
+          );
+        }
+
+        const metrics =
+          await LoansServiceManager.calculateFreeLoanOverdueMetrics(
+            loan,
+            {
+              temporaryInvestment: {
+                amount: money(
+                  temp.amount,
+                  `temporary savings for ${memberName}`
+                ),
+                unitsDate: dateOf(
+                  temp.unitsDate,
+                  `temporary units date for ${memberName}`
+                ),
+                units:
+                  money(
+                    temp.units,
+                    `temporary units for ${memberName}`
+                  ) - reservedTempUnits,
+              },
+            },
+            now
+          );
+
+        interest = money(
+          metrics.cashInterest,
+          `cash interest for loan ${loan._id}`
+        );
+
+        // Avoid counting the same temporary units more than once.
+        reservedTempUnits += Math.min(
+          money(
+            metrics.excessUnits,
+            `excess units for loan ${loan._id}`
+          ),
+          money(
+            metrics.currentTempSavingsUnits,
+            `available temporary units for ${memberName}`
+          )
+        );
+      } else {
+        throw new Error(
+          `Unsupported loan type '${loan.type}' for loan ${loan._id}.`
+        );
+      }
+
+      totalDebt += loan.principalLeft + interest;
+    }
+
+    membersNotPayingLoans.push([
+      memberName,
+      Math.round(totalDebt * 100) / 100,
+      lastPayment ? dateKey(lastPayment) : "",
+      monthsWithoutPayment,
+    ]);
+  }
+
+  // =========================================================
+  // SORT: LONGEST INACTIVITY FIRST
+  // =========================================================
+
+  membersNotSaving.sort(
+    (a, b) =>
+      b[2] - a[2] ||
+      a[0].localeCompare(b[0])
+  );
+
+  membersNotPayingLoans.sort(
+    (a, b) =>
+      b[3] - a[3] ||
+      b[1] - a[1] ||
+      a[0].localeCompare(b[0])
+  );
+
+  return {
+    generatedAt: now.toISOString(),
+    minimumMonths,
+
+    columns: {
+      membersNotSaving: [
+        "Member Name",
+        "Last Saving Date",
+        "Months Without Saving",
+      ],
+      membersNotPayingLoans: [
+        "Member Name",
+        "Total Outstanding Debt",
+        "Last Payment Date",
+        "Months Without Any Payment",
+      ],
+    },
+
+    membersNotSaving,
+    membersNotPayingLoans,
+    warnings,
+  };
+}

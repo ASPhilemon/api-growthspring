@@ -1,6 +1,8 @@
 import * as ServiceManager from "./service.js";
 import * as Response from "../../utils/http-response-util.js";
 import * as UserServiceManager from "../user-service/service.js";
+import { getMembersUnclearedInterest }
+  from "./dividend-interest.js";
 
 export async function getLoans(req, res) {
   let { borrowerId, status, type, year, month, sortBy, sortOrder, page, perPage } = req.query;
@@ -185,4 +187,19 @@ export async function calculateFreeLoanOverdueMetrics(req, res) {
   const user = await UserServiceManager.getUserById(userId);
   const metrics = await ServiceManager.calculateFreeLoanOverdueMetrics(loan, user, new Date(paymentDate));
   Response.sendSuccess(metrics, { req, res });
+}
+
+export async function getUnclearedInterest(req, res, next) {
+  try {
+    const { asOf } = req.query;
+
+    const report = await getMembersUnclearedInterest(
+      undefined,
+      asOf
+    );
+
+    return Response.sendSuccess(report, { req, res });
+  } catch (error) {
+    next(error);
+  }
 }

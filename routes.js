@@ -7,6 +7,8 @@ import userRouter from "./services/user-service/routes.js"
 import withdrawRouter from "./services/withdraw-service/routes.js"
 import authRouter from "./services/auth-service/routes.js"
 import clubFundTxRouter from "./services/admin-service/routes.js"
+import profitsRoutes from "./services/profits-service-v2/routes.js";
+
 
 
 
@@ -25,6 +27,7 @@ export function registerRoutes(app){
   app.use("/point-transactions", pointRouter)
   app.use("/withdraws", withdrawRouter)
   app.use("/fund-transactions", clubFundTxRouter)
+app.use("/api/profits", profitsRoutes);
 
   //register afterAll middleware
   registerAfterAllMiddleware(app)

@@ -19,7 +19,10 @@ if (!fs.existsSync(ENV_FILE_PATH)) {
   throw new Error(`Environment file not found: ${ENV_FILE_PATH}`);
 }
 dotenv.config({ path: ENV_FILE_PATH, override: true})
-
+console.log(
+  "BREVO_SECRET loaded:",
+  Boolean(process.env.BREVO_SECRET)
+);
 
 //connect to database
 const MONGODB_URI = process.env.MONGODB_URI

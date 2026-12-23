@@ -17,6 +17,10 @@ router.post("/initiate", RouteController.initiateLoan);
 router.post("/approve/:id", RouteController.approveLoan);
 router.post("/cancel/:id", RouteController.cancelLoanRequest);
 router.post("/payment/:id", RouteController.processLoanPayment);
+router.get(
+  "/reports/uncleared-interest",
+  RouteController.getUnclearedInterest
+);
 
 // General helper functions
 router.post("/calculate-total-months-due", RouteController.calculateTotalMonthsDue);
