@@ -1,148 +1,240 @@
 import mongoose from "mongoose";
-import * as DB from "../../utils/db-util.js";
-
-const { ObjectId } = mongoose.Types;
-
-// --- Loan Schema ---
-const loanSchema = new mongoose.Schema({
-  duration: { type: Number, required: true },
-  rate: { type: Number, required: true },
-  earliestDate: { type: Date, required: true },
-  latestDate: { type: Date, required: true },
-  type: { type: String, required: true },
-  status: { type: String, required: true, enum: ["Pending Approval", "Ongoing", "Ended", "Cancelled"] },
-  initiatedBy: {
-    id: { type: ObjectId, required: true, ref: 'User' },
-    name: { type: String, required: true }
-  },
-  approvedBy: {
-    id: { type: ObjectId, ref: 'User' },
-    name: { type: String }
-  },
-  worthAtLoan: { type: Number, required: true },
-  amount: { type: Number, required: true },
-  date: { type: Date }, // Renamed from loan_date in your example for consistency
-  borrower: {
-    id: { type: ObjectId, required: true, ref: 'User' },
-    name: { type: String, required: true } 
-  },
-  pointsSpent: { type: Number, default: 0 },
-  principalLeft: { type: Number, required: true },
-  lastPaymentDate: { type: Date, required: true },
-  units: { type: Number, default: 0 },
-  rateAfterDiscount: { type: Number, default: 0 },
-  discount: { type: Number, default: 0 },
-  pointsWorthBought: { type: Number, default: 0 },
-  comment: { type: String },
-  pointsAccrued: { type: Number, default: 0 },
-  interestAccrued: { type: Number, default: 0 },
-  interestAmount: { type: Number, required: true },
-  installmentAmount: { type: Number, required: true },
-
-  sources: [{
-    id: { type: ObjectId, required: true, ref: 'CashLocation' },
-    amount: { type: Number, required: true }
-  }],
-  payments: [{
-    date: { type: Date, required: true },
-    amount: { type: Number, required: true },
-    updatedBy: {
-      id: { type: ObjectId, required: true, ref: 'User' },
-      name: { type: String, required: true }
+import { ZONE, SYSTEM, RULES } from "./constants.js";
+import { atDay, day, check } from "./calculations.js";
+const { Schema } = mongoose;
+const { ObjectId, Mixed } = Schema.Types;
+const required = (type) => ({ type, required: true });
+const actor = new Schema({ id: required(ObjectId), name: required(String) }, { _id: false });
+const allocation = new Schema({ month: required(Number), amount: required(Number) }, { _id: false });
+const payment = new Schema(
+  {
+    // Explicit IDs for new payments only. Reading old payments must not invent IDs.
+    _id: ObjectId,
+    date: required(Date),
+    recordedAt: Date,
+    reference: String,
+    amount: required(Number),
+    location: required(ObjectId),
+    updatedBy: required(actor),
+    principalPaid: Number,
+    interest: { type: [allocation], default: undefined },
+    excessDeposit: {
+      type: new Schema({ id: required(String), amount: required(Number) }, { _id: false }),
     },
-    location: { type: ObjectId, required: true, ref: 'CashLocation' },
-    _id: false
-  }],
-}, { timestamps: true });
+    // Legacy and interest-free breakdowns, absent on new Standard loans.
+    interestPaid: Number,
+    interestPaidByPoints: Number,
+    interestAccrued: Number,
+    capitalizedInterest: Number,
+    balanceAfter: Number,
+    pointsSpent: Number,
+    unitsSpent: Number,
+  },
+  { _id: false },
+);
+const penalty = new Schema(
+  {
+    date: required(Date),
+    recordedAt: required(Date),
+    bonusDeducted: required(Number),
+    pointsDeducted: required(Number),
+    basis: { points: Number, paymentBehaviorBonus: Number, savings: Number },
+  },
+  { _id: false },
+);
+const settlement = new Schema(
+  {
+    onTimeBonus: required(Number),
+    earlyPaymentBonus: required(Number),
+    pointsRestored: required(Number),
+  },
+  { _id: false },
+);
+const loanSchema = new Schema(
+  {
+    loanSystem: String,
+    rulesVersion: Number,
+    monthlyRate: Number,
+    duration: required(Number),
+    amount: required(Number),
+    type: required(String),
+    status: {
+      type: String,
+      required: true,
+      enum: ["Pending Approval", "Ongoing", "Ended", "Cancelled"],
+    },
+    date: Date,
+    earliestDate: required(Date),
+    latestDate: required(Date),
+    borrower: required(actor),
+    initiatedBy: required(actor),
+    approvedBy: actor,
+    comment: String,
+    worthAtLoan: Number,
+    bonusAtApproval: Number,
+    pointsAtApproval: Number,
+    availableLimitAtApproval: Number,
+    pointsSpent: Number,
+    principalLeft: required(Number),
+    sources: [{ id: required(ObjectId), amount: required(Number) }],
+    payments: [payment],
+    penalties: { type: [penalty], default: undefined },
+    settlement,
+    rate: Number,
+    lastPaymentDate: Date,
+    units: Number,
+    reservedUnits: Number,
+    rateAfterDiscount: Number,
+    discount: Number,
+    pointsWorthBought: Number,
+    pointsAccrued: Number,
+    interestAccrued: Number,
+    interestAmount: Number,
+    installmentAmount: Number,
+    actualDuration: Number,
+    pointsRequired: Number,
+  },
+  { timestamps: true, optimisticConcurrency: true },
+);
+loanSchema.index({ "borrower.id": 1, status: 1, type: 1 });
+loanSchema.index({ loanSystem: 1, status: 1, date: 1 });
+const activitySchema = new Schema(
+  {
+    loanId: required(ObjectId),
+    paymentId: required(ObjectId),
+    action: required(String),
+    performedBy: required(actor),
+    reason: required(String),
+    previous: required(Mixed),
+    updated: Mixed,
+    retiredReference: String,
+  },
+  { timestamps: { createdAt: true, updatedAt: false } },
+);
+activitySchema.index({ loanId: 1, createdAt: 1 });
+activitySchema.index({ loanId: 1, retiredReference: 1 });
 
-
-// Define a static method for filtered loan retrieval
-loanSchema.statics.getFilteredLoans = async function({
-  userId, 
+// Filter classifications before pagination. Missing tags belong to legacy loans.
+function delinquency(status) {
+  const today = atDay(day(new Date())).getTime();
+  return {
+    $or: Object.entries(RULES).map(([version, r]) => {
+      const age = {
+        $floor: {
+          $divide: [
+            {
+              $subtract: [
+                today,
+                { $toLong: { $dateTrunc: { date: "$date", unit: "day", timezone: ZONE } } },
+              ],
+            },
+            86400000,
+          ],
+        },
+      };
+      const term = { $multiply: ["$duration", r.monthDays] };
+      const bad = {
+        $multiply: [
+          { $max: [r.minimumClassificationMonth, { $add: ["$duration", r.extraMonths] }] },
+          r.monthDays,
+        ],
+      };
+      return {
+        rulesVersion: Number(version),
+        loanSystem: SYSTEM,
+        status: "Ongoing",
+        $expr:
+          status === "Bad"
+            ? { $gte: [age, bad] }
+            : { $and: [{ $gt: [age, { $add: [term, r.graceDays] }] }, { $lt: [age, bad] }] },
+      };
+    }),
+  };
+}
+loanSchema.statics.getFilteredLoans = async function ({
+  userId,
   year,
-  status, 
-  page = 1, 
   month,
   type,
-  order = -1, 
-  sortBy = "date", 
-  perPage = 2000, // keep your default
-}) {
-  if (typeof year === "string") year = Number(year);
-
-  const pipeline = [];
-  const matchCriteria = [];
-
-  // Basic matches
-  if (type) matchCriteria.push({ type });
-
-  if (status) {
-    if (status === "Overdue") {
-      matchCriteria.push({ status: "Ongoing" }); // refine later if you support overdue
-    } else {
-      matchCriteria.push({ status });
-    }
-  } else {
-    matchCriteria.push({ status: { $in: ["Ended", "Ongoing", "Pending Approval"] } });
-  }
-
+  status,
+  order = -1,
+  sortBy = "date",
+  page = 1,
+  perPage = 2000,
+} = {}) {
+  const match = {};
   if (userId) {
-    if (mongoose.Types.ObjectId.isValid(userId)) {
-      matchCriteria.push({ "borrower.id": new ObjectId(userId) });
-    } else {
-      matchCriteria.push({ "borrower.name": userId });
-    }
+    check(typeof userId === "string" || userId instanceof mongoose.Types.ObjectId, "Invalid member");
+    if (mongoose.isObjectIdOrHexString(userId))
+      match["borrower.id"] = new mongoose.Types.ObjectId(userId);
+    else match["borrower.name"] = userId;
   }
-
-  if (matchCriteria.length) pipeline.push({ $match: { $and: matchCriteria } });
-
-  // Consistent date for filtering/sorting
-  pipeline.push({
-    $addFields: {
-      _effectiveDate: { $ifNull: ["$date", "$earliestDate"] }
-    }
-  });
-
-  // Year / month filters (if provided)
-  const timeExprs = [];
-  if (year)  timeExprs.push({ $eq: [ { $year: "$_effectiveDate" }, year ] });
-  if (month) timeExprs.push({ $eq: [ { $month: "$_effectiveDate" }, month ] });
-  if (timeExprs.length) pipeline.push({ $match: { $expr: { $and: timeExprs } } });
-
-  // Lookup borrower (keep behavior)
-  pipeline.push({
-    $lookup: {
-      from: "users",
-      localField: "borrower.id",
-      foreignField: "_id",
-      as: "borrowerFullDetails"
-    }
-  });
-  pipeline.push({
-    $addFields: {
-      borrower: { $ifNull: [ { $arrayElemAt: ["$borrowerFullDetails", 0] }, "$borrower" ] }
-    }
-  });
-  pipeline.push({ $project: { borrowerFullDetails: 0 } });
-
-  // Sort (map "date" to internal field)
-  const sortFieldMap = { date: "_effectiveDate" };
-  const sortField = sortFieldMap[sortBy] || sortBy;
-  pipeline.push({ $sort: { [sortField]: order } });
-
-  // Paginate
-  pipeline.push({ $skip: (page - 1) * perPage });
-  pipeline.push({ $limit: perPage });
-
-  return DB.query(this.aggregate(pipeline));
+  if (type) {
+    check(typeof type === "string", "Invalid type");
+    match.type = type;
+  }
+  if (status === "Overdue" || status === "Bad") Object.assign(match, delinquency(status));
+  else {
+    check(!status || typeof status === "string", "Invalid status");
+    match.status = status || { $in: ["Pending Approval", "Ongoing", "Ended"] };
+  }
+  const pipeline = [
+    { $match: match },
+    { $set: { _effectiveDate: { $ifNull: ["$date", "$earliestDate"] } } },
+  ];
+  const dt = { date: "$_effectiveDate", timezone: ZONE };
+  if (year) pipeline.push({ $match: { $expr: { $eq: [{ $year: dt }, Number(year)] } } });
+  if (month) pipeline.push({ $match: { $expr: { $eq: [{ $month: dt }, Number(month)] } } });
+  check(
+    [1, -1].includes(order) &&
+      Number.isSafeInteger(page) &&
+      page > 0 &&
+      Number.isSafeInteger(perPage) &&
+      perPage > 0 &&
+      perPage <= 100000,
+    "Invalid pagination",
+  );
+  const field = sortBy === "date" ? "_effectiveDate" : sortBy;
+  check(
+    [
+      "_effectiveDate",
+      "_id",
+      "amount",
+      "duration",
+      "principalLeft",
+      "status",
+      "createdAt",
+      "updatedAt",
+      "borrower.name",
+      "type",
+      "earliestDate",
+    ].includes(field),
+    "Unsupported sort",
+  );
+  pipeline.push(
+    { $sort: { [field]: order, _id: order } },
+    { $skip: (page - 1) * perPage },
+    { $limit: perPage },
+    {
+      $lookup: {
+        from: "users",
+        localField: "borrower.id",
+        foreignField: "_id",
+        pipeline: [{ $project: { fullName: 1, points: 1 } }],
+        as: "member",
+      },
+    },
+    {
+      $set: {
+        borrower: {
+          $ifNull: [{ $first: "$member" }, { _id: "$borrower.id", fullName: "$borrower.name" }],
+        },
+      },
+    },
+    { $unset: "member" },
+  );
+  return this.aggregate(pipeline);
 };
-
-
-// --- Models ---
-const Loan = mongoose.model('Loan', loanSchema);
-
-
-// --- Exports ---
-export {
-  Loan,
-};
+export const Loan = mongoose.models.Loan ?? mongoose.model("Loan", loanSchema);
+export const LoanActivity =
+  mongoose.models.LoanActivity ?? mongoose.model("LoanActivity", activitySchema);

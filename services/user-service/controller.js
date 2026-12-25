@@ -1,4 +1,5 @@
 import * as ServiceManager from "./service.js"
+import * as Dashboard from "./dashboard.js"
 import * as Response from "../../utils/http-response-util.js"
 
 //all users
@@ -9,13 +10,18 @@ export async function getMe(req, res){
 
 export async function getMyDashboard(req, res){
   const {_id : userId } = req.user
-  const dashboard = await ServiceManager.getUserDashboard(userId)
+  const dashboard = await Dashboard.getUserDashboard(userId)
   Response.sendSuccess(dashboard, {req, res})
+}
+
+export async function getDashboardPlan(req, res){
+  const plan = await Dashboard.getDashboardPlan(req.user._id, req.query)
+  Response.sendSuccess(plan, {req, res})
 }
 
 export async function getAdminDashboard(req, res){
   const {_id : userId } = req.user
-  const dashboard = await ServiceManager.getAdminDashboard(userId)
+  const dashboard = await Dashboard.getAdminDashboard(userId)
   Response.sendSuccess(dashboard, {req, res})
 }
 
@@ -70,7 +76,7 @@ export async function getUserById(req, res){
 
 export async function getUserDashboard(req, res){
   const {id : userId } = req.params
-  const dashboard = await ServiceManager.getUserDashboard(userId)
+  const dashboard = await Dashboard.getUserDashboard(userId)
   Response.sendSuccess(dashboard, {req, res})
 }
 

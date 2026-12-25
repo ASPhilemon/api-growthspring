@@ -46,12 +46,11 @@ jobs:
       - name: Deploy via SSH
         uses: appleboy/ssh-action@v1.0.3
         with:
-          host: 13.245.9.204
+          host: 18.205.163.202
           username: ubuntu
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
             cd /home/ubuntu/apps/api-growthspring
             git switch main
             git pull
-            sudo docker compose down
-            sudo docker compose up --build -d
+            pm2 restart prod-api-growthspring

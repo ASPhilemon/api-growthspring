@@ -217,7 +217,7 @@ async function sendDepositDeletedEmail(deposit, user){
 
 //helper functions
 export function _calculatePoints(depositAmount){
-  return Math.floor((depositAmount / 10000) * 3)
+  return Math.floor((depositAmount / 10000) * 5)//Points increased from 3 to 5
 }
 
 async function _awardPoints(deposit){
@@ -319,4 +319,83 @@ function _calculateInvestmentUpdate(updates){
   }
 
   return {totalDeltaAmount, totalDeltaUnits}
+}
+
+// This is the current reward version. If the reward calculation changes, increment this number and update the deposit records accordingly.
+const CURRENT_REWARD = 2;
+export function depositReward(amount, version) {
+  if (version === 1) return Math.floor((amount / 10000) * 3);
+  if (version === 2) return Math.round(amount * 4 * 1000 / 10000) / 1000;
+  throw new Errors.BadRequestError("Unknown deposit reward version");
+}
+
+// Called only inside the loan transaction. Never open an independent session.
+export async function replaceLoanExcess({ userId, previous, replacements }) {
+  const user = await UserServiceManager.getUserById(userId);
+  const investment = user.permanentInvestment;
+  const now = new Date();
+  const eatDay = date => Math.floor((+new Date(date) + 10800000) / 86400000);
+  const today = eatDay(now);
+  const original = new Map();
+  const cash = new Map();
+  const years = new Map();
+  let balance = investment.amount, points = user.points;
+  let units = investment.amount * (today - eatDay(investment.unitsDate));
+  function apply(d, sign) {
+    const day = eatDay(d.date);
+    const date = new Date(day * 86400000);
+    const year = date.getUTCFullYear();
+    const months = years.get(year) ?? Array(12).fill(0);
+    const id = String(d.cashLocation._id);
+    const amount = sign * d.amount;
+    months[date.getUTCMonth()] += amount;
+    years.set(year, months);
+    cash.set(id, (cash.get(id) ?? 0) + amount);
+    balance += amount;
+    units += amount * (today - day);
+    points += sign * depositReward(d.amount, d.rewardVersion);
+  }
+  for (const prior of previous) {
+    const d = await Deposit.findOne({
+      _id: prior.id, source: "Excess Loan Payment", type: "Permanent",
+      "depositor._id": userId, amount: prior.amount,
+      date: prior.date, "cashLocation._id": prior.cashLocationId
+    });
+    if (!d || !d.rewardVersion) throw new Errors.BadRequestError("Verify linked deposit");
+    original.set(d._id, d);
+    apply(d, -1);
+  }
+  const additions = [];
+  for (const d of replacements) {
+    const old = original.get(d._id);
+    const row = { ...d, balanceBefore: old?.balanceBefore ?? balance,
+      pointsBefore: old?.pointsBefore ?? Math.round(points * 1000) / 1000,
+      rewardVersion: old?.rewardVersion ?? CURRENT_REWARD };
+    additions.push(row);
+    apply(row, 1);
+  }
+  if (balance < 0 || investment.units + units < 0) {
+    throw new Errors.BadRequestError("Insufficient savings or units for correction");
+  }
+  for (const d of original.values()) {
+    if (!additions.some(a => a._id === d._id)) await Deposit.deleteOne({ _id: d._id });
+  }
+  for (const d of additions) {
+    if (original.has(d._id)) await Deposit.replaceOne({ _id: d._id }, d, { runValidators: true });
+    else await Deposit.create(d);
+  }
+  for (const [id, amount] of cash) {
+    if (amount) await CashLocationServiceManager.addToCashLocation(id, amount);
+  }
+  for (const [year, deltas] of years) {
+    const record = await YearlyDeposit.findOne({ year });
+    const monthTotals = deltas.map((delta, i) => (record?.monthTotals[i] ?? 0) + delta);
+    const total = (record?.total ?? 0) + deltas.reduce((a,b) => a+b, 0);
+    if (total < 0 || monthTotals.some(n => n < 0)) throw new Errors.BadRequestError("Reconcile yearly deposits");
+    await YearlyDeposit.updateOne({ year }, { $set: { total, monthTotals } }, { upsert: true });
+  }
+  await UserServiceManager.updatePermanentInvestment(userId, {
+    deltaAmount: balance - investment.amount, deltaUnits: units, newUnitsDate: now
+  });
+  await UserServiceManager.applyLoanBenefits(userId, { points: points - user.points });
 }

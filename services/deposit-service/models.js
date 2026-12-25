@@ -74,6 +74,7 @@ const depositSchema = new mongoose.Schema({
       min: 0,
       required: true
     },
+  rewardVersion: Number
   }, { timestamps:true }
 );
 

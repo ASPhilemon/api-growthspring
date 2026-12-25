@@ -9,6 +9,20 @@ router.use(requireUser);
 router.use(requireAdmin);
 
 // General requests
+router.get("/standard/position/:borrowerId", RouteController.position);
+router.get("/standard/quote/:borrowerId", RouteController.quote);
+router.get("/reports/portfolio", RouteController.report("getLoanPortfolioSummary"));
+router.get("/reports/interest", RouteController.report("getLoanInterestReport"));
+router.get("/reports/payments", RouteController.report("getLoanPaymentsReport"));
+router.get("/reports/performance", RouteController.report("getMembersLoanPerformance"));
+router.get("/reports/projections", RouteController.report("getLoanProjections"));
+router.get("/:id/summary", RouteController.summary);
+router.get("/:id/statement", RouteController.statement);
+router.get("/:id/activities", RouteController.activities);
+router.get("/:id/interest", RouteController.breakdown);
+router.patch("/:id/payments/:paymentId", RouteController.updatePayment);
+router.delete("/:id/payments/:paymentId", RouteController.deletePayment);
+router.post("/interest-free/principal-left", RouteController.calculateFreeLoanPrincipleLeft);
 router.get("/", RouteController.getLoans);
 router.get("/:id", RouteController.getLoanById);
 router.get("/:id/payments", RouteController.getLoanPayments);
@@ -45,4 +59,8 @@ router.post("/interest-free/eligibility", RouteController.calculateFreeLoanEligi
 router.post("/interest-free/principle-left", RouteController.calculateFreeLoanPrincipleLeft);
 router.post("/interest-free/overdue-metrics", RouteController.calculateFreeLoanOverdueMetrics);
 
+router.use((error, req, res, next) => {
+  if (error instanceof RangeError) return res.status(400).json({ error: error.message, data: null });
+  next(error);
+});
 export default router;

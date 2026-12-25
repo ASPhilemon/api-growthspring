@@ -4,3 +4,16 @@
 /public/img/profile-photos
 .env
 .env.production
+
+node_modules/
+.env
+.env.*
+.vscode/
+uploads/
+services/statements/
+public/img/profile-photos/
+*.pdf
+*.zip
+*.log
+*.pem
+*.key

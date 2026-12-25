@@ -116,10 +116,10 @@
       <ul class="mb-4">
         <li class="mb-1"  > Loan Amount: <span style="font-weight: bold">UGX <%= amount.toLocaleString() %></span></li>
         <li class="mb-1"  > Loan Duration: <span style="font-weight: bold"> <%= duration %> months</span></li>
-        <li class="mb-1"  > Monthly Installment: <span style="font-weight: bold">UGX <%= installment.toLocaleString() %></span></li>
+        <li class="mb-1"  > Suggested monthly installment <span style="font-weight: bold">UGX <%= installment.toLocaleString() %></span></li>
       </ul>
       <p class='mb-1'>
-        Please ensure timely payments as per the agreed schedule to maintain good standing with the club.
+        <% if (flat) { %>The monthly rate is <%= (rate * 100).toFixed(4) %>%. You may pay in full at maturity. Early repayment does not reduce contractual interest.<% } %>
       </p>
       <p class='mb-5'>
         If you have any questions or need clarifiation, reach out to us

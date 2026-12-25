@@ -16,7 +16,7 @@ export function registerBeforeAllMiddleware(app) {
     next();
   });
 
-  app.use(getUser);
+  app.use(getUser); // attaches req.user if a valid JWT is present
 }
 
 export function registerAfterAllMiddleware(app) {
@@ -25,19 +25,34 @@ export function registerAfterAllMiddleware(app) {
 
 export function getUser(req, res, next) {
   let user = null;
-      
-  let jwt = req.cookies?.jwt || req.headers?.authorization?.split(' ')[1];
+
   try {
-    if (jwt) user = verifyJWT(jwt);
-  }
-  catch (err) {
-    user = null;
+    // 1) Try cookie first
+    let jwt = req.cookies?.jwt;
+
+    // 2) Fallback to Authorization header (Bearer <token>)
+    if (!jwt) {
+      const auth = req.get("authorization") || req.get("Authorization");
+      if (auth && auth.startsWith("Bearer ")) {
+        jwt = auth.slice(7).trim();
+      }
+    }
+
+    // 3) (Optional) Fallback to query param for debugging: ?token=...
+    if (!jwt && req.query?.token) {
+      jwt = req.query.token;
+    }
+
+    if (jwt) {
+      user = verifyJWT(jwt); // throws if invalid
+    }
+  } catch (err) {
+    user = null; // invalid token => unauthenticated
   }
 
   req.user = user;
   next();
 }
-
 
 export function requireUser(req, res, next) {
   if (!req.user) {
@@ -58,7 +73,7 @@ export function errorHandler(err, req, res, next) {
   const errMessage = isAppError ? err.message : "Sorry, an unknown error occured";
   Response.sendError(errMessage, statusCode, { req, res });
   const NODE_ENV = process.env.NODE_ENV;
-  if (["debug", "debug-mongoose", "production"].includes(NODE_ENV)) {
-    console.error("=== ", err);
+  if (["debug", "debug-mongoose"].includes(NODE_ENV)) {
+    console.error(err);
   }
 }

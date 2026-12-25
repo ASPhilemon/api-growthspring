@@ -112,6 +112,7 @@
       <h3 class = "subject text-primary" >Loan Cleared</h3>
       <p class='mb-4'>
         We acknowledge receipt of your loan payment of  <span style="font-weight: bold">UGX  <%= amount_paid.toLocaleString() %> </span> made on <span style="font-weight: bold"> <%= date %>. </span>
+        <% if (excess) { %>UGX <%= excess.toLocaleString() %> was also credited to your savings.<% } %>
       </p>
       <p class="mb-4">
         We are glad to inform you that your loan is now fully cleared to <span style="font-weight: bold" >zero balance.</span> 

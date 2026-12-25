@@ -1,1383 +1,624 @@
-//GENERAL_REQUESTS
-//STANDARD_LOAN_FUNCTIONS
-//LOAN_LIMIT_MULTIPLIER
-//STD_LOAN_LIMIT
-//INITIATE_STD_LOAN
-//APPROVE_STD_LOAN
-//PROCESS_STD_LOAN_PYMT
-//TEMPORARY_LOANS
+import mongoose from "mongoose";
+import { createHash } from "node:crypto";
+import { NotFoundError } from "../../utils/error-util.js";
+import { Loan, LoanActivity } from "./models.js";
+import { SYSTEM, CURRENT_VERSION, rules } from "./constants.js";
+import * as C from "./calculations.js";
+import * as Legacy from "./legacy.js";
+import * as Free from "./interest-free.js";
+import * as Host from "./integrations.js";
+import * as Input from "./schemas.js";
 
-import * as DateUtil from "../../utils/date-util.js";
-
-
-
-// model
-import { Loan } from "./models.js";
-import mongoose from "mongoose"; 
-
-import { v4 as uuidv4 } from 'uuid';
-
-// util
-import * as DB from "../../utils/db-util.js";
-import * as ErrorUtil from "../../utils/error-util.js";
-import { getDaysDifference } from "../../utils/date-util.js";
-
-import CONSTANTS from '../../src/config/constants.js'; 
-import * as Errors from "../../utils/error-util.js"
-import * as Validator from "../../utils/validator-util.js"
-
-// collaborator services
-import * as UserServiceManager from "../user-service/service.js";
-import * as EmailServiceManager from "../email-service/service.js";
-import * as DepositServiceManager from "../deposit-service/service.js";
-import * as PointsServiceManager from "../point-service/service.js";
-import * as CashLocationServiceManager from '../cash-location-service/service.js';
-
-
-import path from "path";
-import { fileURLToPath } from "url";
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const LOAN_TEMPLATES_PATH = path.resolve(__dirname, "./email-templates");
- 
-
-
-//....................................GENERAL_REQUESTS.....................................
-
-/**
- * Retrieves a list of loans based on filter, sort, and pagination criteria.
- * @param {object} params - Object containing filter, sort, and pagination.
- * @returns {Promise<Array>} A promise that resolves to an array of loan documents.
- */
-export async function getLoans({ userId, year, status, sort, pagination, type, month }) {
-  // map incoming objects → model’s expected primitives
-  const order   = typeof sort?.order === "number" ? sort.order : -1;
-  const sortBy  = sort?.field || "date";
-  const page    = Number.isInteger(pagination?.page) ? pagination.page : 1;
-  const perPage = Number.isInteger(pagination?.perPage) ? pagination.perPage : 2000;
-
-  // ensure year is numeric if provided
-  if (typeof year === "string") year = Number(year);
-
-  return Loan.getFilteredLoans({
-    userId,
-    year,
-    status,
-    type,
-    month,
-    order,
-    sortBy,
-    page,
-    perPage,
-  });
+export * from "./reports.js";
+const { check, sum, isFlat, day } = C;
+const { actor, objectId, validate } = Input;
+const { transaction, account, member, applyBenefits } = Host;
+const PENDING = "Pending Approval";
+const free = (l) => l.type === "Interest-Free";
+function assertSystem(l) {
+  check(!l.loanSystem || isFlat(l), "Unsupported loan system. Verify this contract before posting.");
+  if (isFlat(l))
+    check(Number.isInteger(l.rulesVersion) && rules(l.rulesVersion), "Missing contract rules");
 }
-
-
-/**
- * Fetches a loan by its ID. Throws an error if not found.
- * @param {string} loanId - The ID of the loan.
- * @returns {Promise<object>} The loan document.
- * @throws {ErrorUtil.AppError} If loan is not found.
- */
-export async function getLoanById(loanId) {
-  const loan = await DB.query(Loan.findById(loanId));
-  Validator.assert(loan, "Loan not found.", Errors.AppError);
+async function load(id) {
+  const loan = await Loan.findById(objectId(id));
+  if (!loan) throw new NotFoundError("Loan not found");
+  assertSystem(loan);
   return loan;
 }
-
-/**
- * Retrieves all payments for a specific loan.
- * @param {string} loanId - The ID of the loan.
- * @returns {Promise<Array>} An array of payment sub-documents.
- * @throws {ErrorUtil.AppError} If the loan is not found.
- */
-export async function getLoanPayments(loanId) {
-  const loan = await getLoanById(loanId);
-  return loan.payments || [];
+// Populate legacy response fields on a plain copy only.
+function present(l) {
+  if (!isFlat(l)) return l;
+  const interest = C.contractualInterest(l);
+  const last = l.payments.at(-1);
+  return {
+    ...l,
+    rate: l.monthlyRate * l.duration,
+    rateAfterDiscount: l.monthlyRate * l.duration,
+    installmentAmount: Math.round((l.amount + interest) / l.duration),
+    interestAmount: sum(l.payments, C.interestPaid),
+    lastPaymentDate: last?.date ?? l.date,
+    discount: (l.pointsSpent ?? 0) * rules(l.rulesVersion).pointValue,
+  };
+}
+export async function getLoans(options = {}) {
+  const { sort = {}, pagination = {}, filter = {}, ...props } = options;
+  const result = await Loan.getFilteredLoans({
+    ...filter,
+    ...props,
+    userId: props.userId ?? filter.userId ?? filter["borrower.id"],
+    sortBy: sort.field || "date",
+    order: sort.order ?? -1,
+    page: pagination.page ?? 1,
+    perPage: pagination.perPage ?? 2000,
+  });
+  return result.map(present);
+}
+export async function getLoanById(id) {
+  return present((await load(id?.loanId ?? id)).toObject());
+}
+export async function getLoanPayments(id) {
+  return (await getLoanById(id)).payments;
+}
+export async function getLoanPayment(id, paymentId) {
+  const p = (await getLoanPayments(id)).find(
+    (p) => p._id && String(p._id) === String(paymentId ?? id.paymentId),
+  );
+  if (!p) throw new NotFoundError("Payment not found");
+  return p;
+}
+export function getLoanActivities(id) {
+  return LoanActivity.find({ loanId: objectId(id) })
+    .sort({ createdAt: 1, _id: 1 })
+    .lean();
+}
+export async function getLoanSummary(id) {
+  const loan = await getLoanById(id);
+  const { totalInterestDue } = calculateCashInterestDueAmount(loan, new Date(), 0);
+  return {
+    loan,
+    classification: C.calculateLoanStatus(loan, new Date()),
+    outstandingInterest: totalInterestDue,
+    outstandingPrincipal: loan.principalLeft,
+    outstandingDebt: loan.principalLeft + totalInterestDue,
+  };
 }
 
-/**
- * Retrieves a specific payment from a loan.
- * @param {string} loanId - The ID of the loan.
- * @param {string} paymentId - The ID of the payment sub-document.
- * @returns {Promise<object>} The payment sub-document.
- * @throws {ErrorUtil.AppError} If loan or payment not found.
- */
-export async function getLoanPayment(loanId, paymentId) {
-  const loan = await getLoanById(loanId);
-  const payment = loan.payments.id(paymentId);
-  Validator.assert(payment, "Loan payment not found.", Errors.AppError);
-  return payment;
+async function assess(doc, user, now, post) {
+  const l = doc.toObject();
+  const result = C.reassess(l, l, account(user), now);
+  const added = result.penalties.length - (l.penalties?.length ?? 0);
+  if (added > 0) {
+    if (post) {
+      doc.penalties = result.penalties;
+      await applyBenefits(user._id, result.delta);
+      await doc.save();
+    }
+    C.adjust(user, result.delta);
+  }
+  return added;
 }
-
-/**
- * Initiates a new loan request, dispatching to the appropriate internal function
- * based on the specified loan type.
- *
- * @param {number} amount - The requested loan amount.
- * @param {number} duration - The loan duration in months.
- * @param {Date|string} earliestDate - The earliest possible disbursement date.
- * @param {Date|string} latestDate - The latest possible disbursement date.
- * @param {string} borrowerId - The ID of the borrower.
- * @param {object} currentUser - The user initiating the request.
- * @param {string} loanType - The type of loan to initiate ("Standard" or "Interest-Free").
- * @returns {Promise<object>} A promise that resolves to the created loan document.
- * @throws {ErrorUtil.AppError} If borrower not found, or unsupported loan type, or loan-specific limits exceeded.
- */
+async function borrowingPosition(user, now, post = false) {
+  const loans = await Loan.find({ "borrower.id": user._id, type: "Standard", status: "Ongoing" }).sort({
+    date: 1,
+    _id: 1,
+  });
+  let outstandingPrincipal = 0,
+    outstandingInterest = 0;
+  for (const doc of loans) {
+    assertSystem(doc);
+    const l = doc.toObject();
+    if (isFlat(l)) await assess(doc, user, now, post);
+    outstandingPrincipal += l.principalLeft;
+    outstandingInterest += isFlat(l)
+      ? C.remainingInterest(l)
+      : Legacy.calculateCashInterestDueAmount({ loan: l, dueDate: now, availablePoints: 0 }).gross;
+  }
+  return C.position({
+    ...account(user),
+    outstandingPrincipal: Math.round(outstandingPrincipal),
+    outstandingInterest: Math.round(outstandingInterest),
+  });
+}
+async function borrower(id) {
+  const value = await member(objectId(id));
+  return { ...(value.toObject?.() ?? value), ...account(value) };
+}
+export async function getBorrowingPosition(id) {
+  return transaction(async (now) => borrowingPosition(await borrower(id), now));
+}
+export const getBorrowingQuote = ({ borrowerId }) => getBorrowingPosition(borrowerId);
+export async function getLoanQuote({ borrowerId, amount, duration }) {
+  return C.calculateLoanTerms(
+    { amount: Number(amount), duration: Number(duration) },
+    await getBorrowingPosition(borrowerId),
+  );
+}
+export async function calculateStandardLoanLimit(userId) {
+  const result = await getBorrowingPosition(userId);
+  const date = new Date();
+  const since = C.plusDays(date, -365);
+  const paid = await Loan.aggregate([
+    {
+      $match: {
+        "borrower.id": objectId(userId),
+        type: "Standard",
+        status: { $in: ["Ended", "Ongoing"] },
+      },
+    },
+    { $unwind: "$payments" },
+    { $match: { "payments.date": { $gte: since, $lte: date } } },
+    {
+      $group: {
+        _id: null,
+        paid: { $sum: { $ifNull: ["$payments.interestPaid", { $sum: "$payments.interest.amount" }] } },
+        missing: {
+          $sum: {
+            $cond: [
+              { $or: [{ $isArray: "$payments.interest" }, { $isNumber: "$payments.interestPaid" }] },
+              0,
+              1,
+            ],
+          },
+        },
+      },
+    },
+  ]);
+  return {
+    ...result,
+    loanLimit: result.availableLimit,
+    loanMultiplier: result.savings ? result.fullLimit / result.savings : null,
+    interestPaidInLastYear: paid[0]?.missing ? null : (paid[0]?.paid ?? 0),
+    historyComplete: !paid[0]?.missing,
+  };
+}
+export async function assessOverdueLoans() {
+  let assessed = 0;
+  const errors = [];
+  const cursor = Loan.find({
+    loanSystem: SYSTEM,
+    status: "Ongoing",
+    type: "Standard",
+    date: { $lte: new Date() },
+  })
+    .select("_id date duration rulesVersion penalties.date")
+    .sort({ date: 1, _id: 1 })
+    .lean()
+    .cursor();
+  for await (const candidate of cursor) {
+    const { _id } = candidate;
+    try {
+      // Skip immature or already assessed loans before opening a transaction.
+      const r = rules(candidate.rulesVersion);
+      const applied = candidate.penalties?.length ?? 0;
+      const due = C.maturityDays(candidate) + (applied ? applied * r.monthDays : r.graceDays);
+      if (due >= C.cutoffDays(candidate) || C.elapsed(candidate, new Date()) <= due) continue;
+      assessed += await transaction(async (now) => {
+        const doc = await load(_id);
+        if (doc.status !== "Ongoing") return 0;
+        if (C.penaltyPeriods(doc.toObject(), now).length <= (doc.penalties?.length ?? 0)) return 0;
+        return assess(doc, await borrower(doc.borrower.id), now, true);
+      });
+    } catch (e) {
+      errors.push({ loanId: String(_id), message: e.message });
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, "Some overdue assessments failed");
+  return assessed;
+}
 export async function initiateLoan(
   amount,
   duration,
-  date,
+  earliestDate,
   borrowerId,
   currentUser,
   loanType,
-  comment
+  comment,
 ) {
-
-  Validator.required({ amount, duration, date, borrowerId, currentUser, loanType, comment });
-
-  const borrowerUser = await UserServiceManager.getUserById(borrowerId);
-
-  Validator.assert(borrowerUser, "Borrower not found.", Errors.AppError);
-
-  // Dispatch based on loanType
-  await DB.transaction(async ()=> {  
-  switch (loanType) {
-    case "Standard":
-      return await initiateStandardLoanRequest(
-        amount, duration, date, borrowerUser, currentUser, comment
-      );
-    case "Interest-Free":
-      return await initiateFreeLoanRequest(
-        amount, duration, date, borrowerUser, currentUser, comment
-      );
-    default:
-      Validator.assert(false, `Unsupported loan type for initiation: ${loanType}`, Errors.AppError );
-  }
-  })
-}
-
-/**
- * Approves a pending loan request (either Standard or Interest-Free) and disburses funds.
- * This function acts as a dispatcher, calling the appropriate approval handler based on loan type.
- *
- * @param {string} loanId - The ID of the loan to approve.
- * @param {object} approvedBy - The user approving the loan (from req.user).
- * @param {Array<object>} sources - An array of objects { id: cashLocationId, amount: number } for disbursement.
- * @returns {Promise<object>} A promise that resolves to the updated loan document.
- * @throws {ErrorUtil.AppError} If loan not found, not pending, or an unknown loan type.
- */
-export async function approveLoan(loanId, approvedBy, sources) {
-  Validator.required({ loanId, approvedBy, sources });
-  const loan = await getLoanById(loanId);
-  const borrowerUser = await UserServiceManager.getUserById(loan.borrower.id);
-  Validator.assert(loan, "Loan not found.", Errors.AppError);
-  Validator.assert(loan.status === "Pending Approval",
-    `Loan with ID ${loanId} is not in 'Pending Approval' status. Current status: ${loan.status}.`,
-    Errors.AppError 
-  );
-
-  // Dispatch based on loan type
-  await DB.transaction(async ()=> {  
-  if (loan.type === "Standard") {
-    return await approveStandardLoanRequest(loan, approvedBy, sources, borrowerUser);
-  } else if (loan.type === "Interest-Free") {
-    return await approveFreeLoanRequest(loan, approvedBy, sources, borrowerUser);
-  } else {
-    Validator.assert(false, `Unsupported loan type for approval: ${loan.type}`, Errors.AppError );
-  }
-   })
-}
-
-/**
- * Cancels a pending loan request.
- * @param {string} loanId - The ID of the loan request to cancel.
- * @returns {Promise<object>} A success message if cancelled.
- * @throws {ErrorUtil.AppError} If loan not found or not in pending status.
- */
-export async function cancelLoanRequest(loanId) {
-  const loan = await getLoanById(loanId);
-  Validator.assert(loan.status === "Pending Approval", "Only 'Pending Approval' loans can be cancelled.", Errors.AppError);
-  
-  const updatedLoanResult = await Loan.updateOne({ _id: loanId }, { status: "Cancelled" });
-
-  Validator.assert(updatedLoanResult.matchedCount > 0, "Loan request not found or failed to cancel.", Errors.InternalServerError);
-  return { msg: 'Loan request cancelled successfully.' };
-}
-
-/**
- * Processes a loan payment, dispatching to the appropriate internal function
- * based on the loan type.
- *
- * @param {string} loanId - The ID of the loan being paid.
- * @param {number} paymentAmount - The amount paid.
- * @param {string} cashLocationId - The ID of the cash location where payment was received.
- * @param {object} currentUser - The user recording the payment.
- * @returns {Promise<object>} The updated loan document and a payment message.
- * @throws {ErrorUtil.AppError} If loan or borrower not found, loan status is invalid, or unsupported loan type.
- */
-export async function processLoanPayment(loanId, paymentAmount, cashLocationId, currentUser, paymentDate) {
-  Validator.required({ loanId, paymentAmount, cashLocationId, currentUser, paymentDate });
-  const loan = await getLoanById(loanId);
-  Validator.assert(loan, "Loan not found.", Errors.AppError);
-  const borrowerUser = await UserServiceManager.getUserById(loan.borrower.id);
-  Validator.assert(borrowerUser, "Borrower user not found for loan payment processing.", Errors.AppError);
-  Validator.assert(loan.status === "Ongoing",
-    `Payment cannot be made on a loan with status: '${loan.status}'.`,
-    Errors.AppError 
-  );
-
-  await DB.transaction(async ()=> {
-  switch (loan.type) {
-    case "Standard":
-      await processStandardLoanPayment(
-        loan, borrowerUser, paymentAmount, cashLocationId, currentUser, paymentDate, 
-      );
-      break;
-    case "Interest-Free":
-      await processFreeLoanPayment(
-        loan, borrowerUser, paymentAmount, cashLocationId, currentUser, paymentDate, 
-      );
-      break;
-    default:
-      Validator.assert(false, `Unsupported loan type for payment processing: ${loan.type}`, Errors.AppError );
-  }
-   })
-  return ''; 
-}
-
-//.......................GENERAL_HELPER_FUNCTIONS..............................
-
-/**
- * Calculates total number of unpaid/due months considering a grace period.
- * @param {Date} startDate - The start date for calculation.
- * @param {Date} endDate - The end date for calculation.
- * @returns {number} The total number of months due.
- */
-function calculateTotalMonthsDue(startDate, endDate) {
-  let daysDifference = Math.max(0, getDaysDifference(startDate, endDate));
-  let months = Math.floor(daysDifference / CONSTANTS.ONE_MONTH_DAYS);
-  let daysIntoMonth = daysDifference % CONSTANTS.ONE_MONTH_DAYS;
-
-  // Apply grace period: if days into month is within grace period, don't count it as a full month
-  if (daysIntoMonth <= CONSTANTS.GRACE_PERIOD_DAYS) {
-    months = months;
-  } else if (daysIntoMonth > CONSTANTS.GRACE_PERIOD_DAYS) {
-    // If days into month exceeds grace period, count it as an additional month
-    months += 1;
-  }
-  return months;
-}
-
-/**
- * Calculates the number of months whose interest can be cleared with points given a loan duration.
- * This is about the *total* point-eligible months based on the loan's life, where for each year,
- * only the months after a certain threshold are counted.
- * @param {Date} loanStartDate - The original loan start date.
- * @param {Date} calculationEndDate - The date up to which to calculate the loan duration.
- * @returns {number} The number of point-eligible months.
- */
-function calculatePointMonthsAccrued(loanStartDate, calculationEndDate) {
-  const totalDaysSinceLoan = getDaysDifference(loanStartDate, calculationEndDate);
-  // Convert days to months, assuming 30 days per month
-  let loanDurationMonths = totalDaysSinceLoan / 30;
-  // Apply the 0.24 rule for rounding up/down for month calculation as a way to consider grace period.
-  loanDurationMonths = (loanDurationMonths % 1 < 0.24) ? Math.trunc(loanDurationMonths) : Math.ceil(loanDurationMonths);
-
-  if (loanDurationMonths <= 0) {
-      return 0;
-  }
-
-  const fullYears = Math.floor(loanDurationMonths / 12);
-  const remainingMonths = loanDurationMonths % 12;
-
-  const pointMonthsPerYear = 12 - CONSTANTS.ONE_YEAR_MONTH_THRESHOLD;
-
-  const pointsFromFullYears = fullYears * pointMonthsPerYear;
-  const pointsFromRemainder = Math.max(0, remainingMonths - CONSTANTS.ONE_YEAR_MONTH_THRESHOLD);
-
-  return pointsFromFullYears + pointsFromRemainder;
-}
-
-/**
- * Creates and persists a new loan document with common properties.
- * This function abstracts the core loan document construction and database insertion.
- *
- * @param {object} params - Object containing all necessary parameters for loan creation.
- * @returns {Promise<object>} A promise that resolves to the created loan document.
- */
-export async function createAndPersistLoan(params) {
-  const today = DateUtil.getToday();
-
-  const newLoan = {
-    duration: params.duration,
-    units: params.loanUnits,
-    interestAccrued: 0,
-    pointsAccrued: 0,
-    rate: params.rate,
-    type: params.type,
-    earliestDate: params.earliestDate,
-    latestDate: params.latestDate,
-    status: "Pending Approval",
-    installmentAmount: params.installmentAmount,
-    initiatedBy: { id: params.currentUser._id, name: params.currentUser.fullName },
-    approvedBy: {},
-    worthAtLoan: params.borrowerUser.permanentInvestment.amount,
-    amount: params.amount,
-    date: params.date,
-    borrower: { id: params.borrowerUser._id, name: params.borrowerUser.fullName },
-    pointsSpent: params.pointsSpent,
-    discount: 0,
-    comment: params.comment,
-    pointsWorthBought: 0,
-    rateAfterDiscount: params.rateAfterDiscount,
-    interestAmount: params.interestAmount,
-    principalLeft: params.amount,
-    lastPaymentDate: today,
-  };
-
-  const createdLoan = await DB.query(Loan.create(newLoan));
-  return createdLoan;
-}
-
-//..................................STANDARD_LOAN_FUNCTIONS.....................................
-
-//.............INITIATE_STD_LOAN
-/**
- * Initiates a new loan request.
- * @param {number} amount - The requested loan amount.
- * @param {number} duration - The loan duration in months.
- * @param {Date|string} earliestDate - The earliest possible disbursement date.
- * @param {Date|string} latestDate - The latest possible disbursement date.
- * @param {string} borrowerUser - The borrower.
- * @param {object} currentUser - The user initiating the request.
- * @returns {Promise<object>} A promise that resolves to the created loan document.
- * @throws {ErrorUtil.AppError} If required information is missing, borrower not found, or loan limit exceeded.
- */
-async function initiateStandardLoanRequest(
-  amount,
-  duration,
-  date,
-  borrowerUser,
-  currentUser,
-  comment
-) {
-
-  Validator.required({ amount, duration, date, borrowerUser, currentUser, comment });
-  const {loanLimit} = await calculateStandardLoanLimit(borrowerUser._id.toString()); 
-  Validator.assert(amount <= loanLimit,
-    `The Loan Limit of ${Math.round(loanLimit).toLocaleString('en-US')} has been exceeded!`,
-    Errors.AppError 
-  );
-
-  const { totalRate, pointsSpent, actualInterest, installmentAmount } =
-    calculateStandardLoanRequestMetrics(amount, duration, borrowerUser.points);
-  const createdLoan = await createAndPersistLoan({
-    amount,
-    duration,
-    date: date,
-    earliestDate: date,
-    latestDate: date,
-    borrowerUser,
-    currentUser,
-    rate: totalRate,
-    type: "Standard",
-    loanUnits: 0,
-    interestAmount: 0,
-    installmentAmount: installmentAmount,
-    pointsSpent: pointsSpent,
-    rateAfterDiscount: totalRate,
-    comment: comment
+  const req =
+    typeof amount === "object"
+      ? amount
+      : { amount, duration, earliestDate, borrowerId, currentUser, loanType, comment };
+  const data = validate(Input.request, {
+    amount: req.amount,
+    duration: req.duration,
+    earliestDate: req.earliestDate ?? req.date,
+    latestDate: req.latestDate,
+    borrowerId: String(req.borrowerId),
+    loanType: req.loanType,
+    comment: req.comment,
   });
-
-  return createdLoan;
-}
-//.....................HELPER_FUNCTIONS_FOR_INITIATING_STANDARD_LOANS...................................
-
-/**
- * Fetches user data and calculates their available standard loan limit.
- * @param {string} borrowerId - The ID of the borrower.
- * @returns {Promise<number>} The calculated loan limit.
- */
-export async function calculateStandardLoanLimit(borrowerId) {
-  const user = await UserServiceManager.getUserById(borrowerId);
-  Validator.assert(user, "Borrower user not found for loan limit calculation.", Errors.AppError);
-
-  const ongoingDebts = await DB.query(Loan.find({
-      "borrower.id": new mongoose.Types.ObjectId(borrowerId),
-      status: "Ongoing",
-      type: "Standard"
-  }));
-
-  const today = DateUtil.getToday();
-  const dateAYearAgo = new Date(today.getTime() - (365 * 24 * 60 * 60 * 1000));
-  const userId = borrowerId;
-  const periodEnd = today;
-  const periodStart = dateAYearAgo;
-
-  const interestPaidInLastYear = await getAggregatedLoanInterestByPeriod({
-      userId,
-      periodStart,
-      periodEnd
-  });
-
-  const {loanMultiplier, loanLimit} = _calculateLimit(user, ongoingDebts, interestPaidInLastYear)
-  return {loanMultiplier, loanLimit, interestPaidInLastYear} ;
-}
-
-/**
- * Calculates the loan limit based on pre-fetched user data.
- * This is a pure function for easier testing.
- * @param {object} user - The borrower's user document.
- * @param {Array<object>} ongoingDebts - An array of the user's ongoing loans.
- * @param {number} interestPaidInLastYear - The total interest paid by the user in the last year.
- * @returns {number} The calculated loan limit.
- */
-export function _calculateLimit(user, ongoingDebts, interestPaidInLastYear) {
-  
-  const totalOngoingPrincipal = ongoingDebts.reduce((total, loan) => total + loan.principalLeft, 0);
-  const loanMultiplier = getLimitMultiplier(interestPaidInLastYear, user.permanentInvestment.amount);
-  const loanLimit = (user.permanentInvestment.amount || 0) * loanMultiplier - totalOngoingPrincipal
-  return {loanMultiplier, loanLimit};
-}
-
-
-//...................................FUNCTIONS_TO_DETERMINE_INTEREST_CHARGED_IN_A_SPECIFIC_PERIOD..........
-/**
- * Aggregates interest from loans for specified members within a given period,
- * categorizing them based on their start/effective-end dates.
- *
- * @param {object} options - Options object.
- * @param {string|string[]} options.memberIds - Single member id string or array of member id strings.
- * @param {Date} options.periodStart - The start date of the period for interest aggregation.
- * @param {Date} options.periodEnd - The end date of the period for interest aggregation.
- * @returns {Promise<number>} The total aggregated interest for all categorized loans.
- * @throws {ErrorUtil.AppError} If validation fails or database operations encounter issues.
- */
-export async function getAggregatedLoanInterestByPeriod({ userId, periodStart, periodEnd }) {
-  Validator.required({ userId, periodStart, periodEnd });
-
-  function toStartOfDay(d) {
-    const x = d instanceof Date ? d : new Date(d);
-    return new Date(x.getFullYear(), x.getMonth(), x.getDate(), 0, 0, 0, 0);
-  }
-  function toEndOfDay(d) {
-    const x = d instanceof Date ? d : new Date(d);
-    return new Date(x.getFullYear(), x.getMonth(), x.getDate(), 23, 59, 59, 999);
-  }
-
-  const A = toStartOfDay(periodStart);
-
-  // You said B is always current date; keep using normalized "today end"
-  const B = toEndOfDay(periodEnd);
-
-  const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
-
-  const type = "Standard";
-  const sort = { field: "date", order: -1 };
-  const pagination = { page: 1, perPage: 2000 };
-
-  const ongoingLoansAll =
-    (await getLoans({ userId, status: "Ongoing", sort, pagination, type })) || [];
-  const endedLoansMaybe =
-    (await getLoans({ userId, status: "Ended", sort, pagination, type })) || [];
-
-  const ongoingLoans = ongoingLoansAll.filter((l) => {
-    const start = new Date(l.date);
-    return !Number.isNaN(start) && start.getTime() <= B.getTime();
-  });
-
-  const endedLoans = endedLoansMaybe.filter((l) => {
-    const start = new Date(l.date);
-    const lp = l.lastPaymentDate ? new Date(l.lastPaymentDate) : null;
-    return (
-      !Number.isNaN(start) &&
-      start.getTime() <= B.getTime() &&
-      lp &&
-      !Number.isNaN(lp) &&
-      lp.getTime() > A.getTime()
-    );
-  });
-
-  // ---------------------------
-  // Snapshot helpers still needed (for principalLeftAt(A) + units)
-  // ---------------------------
-  function paymentsUpTo(lo, cutoff) {
-    const list = Array.isArray(lo.payments) ? lo.payments : [];
-    const c = cutoff instanceof Date ? cutoff : new Date(cutoff);
-    const cts = c.getTime();
-    return list.filter((p) => {
-      const d = new Date(p?.date);
-      return !Number.isNaN(d) && d.getTime() <= cts;
-    });
-  }
-
-  function principalLeftAt(lo, cutoff) {
-    const base = n(lo.amount);
-    const totalMonthsDue = calculateTotalMonthsDue(lo.date, cutoff);
-    const grown = base * Math.pow(1 + CONSTANTS.MONTHLY_LENDING_RATE, totalMonthsDue);
-    const paidUpTo = paymentsUpTo(lo, cutoff).reduce((s, p) => s + n(p.amount), 0);
-    const left = grown - paidUpTo;
-    return left > 0 ? left : 0;
-  }
-
-  // ---------------------------
-  // Interest due "now" (no snapshots)
-  // ---------------------------
-  function interestDueNow(lo) {
-    const pLen = Array.isArray(lo.payments) ? lo.payments.length : 0;
-    const pLeft = n(lo.principalLeft); // current server value
-    const lastPaid = lo.lastPaymentDate ? new Date(lo.lastPaymentDate) : new Date(lo.date);
-    const loanStart = new Date(lo.date);
-
-    return n(
-      calculateTotalInterestDueAmount(
-        pLen,
-        pLeft,
-        lastPaid,
-        loanStart,
-        B // "now" as-of point
-      )
-    );
-  }
-
-  function accruedInterestAtB(lo, isEnded) {
-    const paidToDate = n(lo.interestAmount);
-    const dueAtB = isEnded ? 0 : interestDueNow(lo);
-    return paidToDate + dueAtB;
-  }
-
-  // ---------------------------
-  // Loan units (principal × time)
-  // ---------------------------
-  const MS_PER_DAY = 24 * 60 * 60 * 1000;
-
-  function loanUnitsBetween({ lo, start, end, principalAtStart }) {
-    const s = start instanceof Date ? start : new Date(start);
-    const e = end instanceof Date ? end : new Date(end);
-    if (!s || !e || Number.isNaN(s) || Number.isNaN(e) || e <= s) return 0;
-
-    const payments = Array.isArray(lo.payments) ? lo.payments : [];
-    const pts = payments
-      .map((p) => ({ ...p, _d: new Date(p?.date) }))
-      .filter((p) => p._d && !Number.isNaN(p._d) && p._d > s && p._d <= e)
-      .sort((a, b) => a._d - b._d);
-
-    let principal = Math.max(0, n(principalAtStart));
-    let prev = s;
-    let units = 0;
-
-    for (const p of pts) {
-      const dtDays = Math.max(0, (p._d.getTime() - prev.getTime()) / MS_PER_DAY);
-      units += principal * dtDays;
-
-      principal = Math.max(0, principal - n(p.amount));
-      prev = p._d;
-    }
-
-    const tailDays = Math.max(0, (e.getTime() - prev.getTime()) / MS_PER_DAY);
-    units += principal * tailDays;
-
-    return units;
-  }
-
-  function loanUnitsTotalToB(lo) {
-    const loanStart = new Date(lo.date);
-    if (Number.isNaN(loanStart) || B <= loanStart) return 0;
-
-    return loanUnitsBetween({
-      lo,
-      start: loanStart,
-      end: B,
-      principalAtStart: n(lo.amount),
-    });
-  }
-
-  function loanUnitsInPeriod(lo) {
-    const loanStart = new Date(lo.date);
-    if (Number.isNaN(loanStart) || B <= loanStart) return 0;
-
-    const periodStart = A > loanStart ? A : loanStart;
-    if (B <= periodStart) return 0;
-
-    const principalAtStart = loanStart < A ? principalLeftAt(lo, A) : n(lo.amount);
-
-    return loanUnitsBetween({
-      lo,
-      start: periodStart,
-      end: B,
-      principalAtStart,
-    });
-  }
-
-  function allocatedInterestAccruedInPeriod(lo, isEnded) {
-    const unitsTotal = loanUnitsTotalToB(lo);
-    if (unitsTotal <= 0) return 0;
-
-    const unitsPeriod = loanUnitsInPeriod(lo);
-    if (unitsPeriod <= 0) return 0;
-
-    const totalAccruedAtB = accruedInterestAtB(lo, isEnded);
-    const ratio = unitsPeriod / unitsTotal;
-    const safeRatio = ratio < 0 ? 0 : ratio > 1 ? 1 : ratio;
-
-    return totalAccruedAtB * safeRatio;
-  }
-  
-  const ongoingLoansInterest = ongoingLoans.reduce((sum, lo) => {
-    //console.log(lo.amount, allocatedInterestAccruedInPeriod(lo, false));
-    return sum + allocatedInterestAccruedInPeriod(lo, false);
-  }, 0);
-
-  const endedLoansInterest = endedLoans.reduce(
-    (sum, lo) => sum + allocatedInterestAccruedInPeriod(lo, true),
-    0
-  );
-
-  return ongoingLoansInterest + endedLoansInterest;
-}
-
-
-
-//...................................FUNCTIONS_TO_DETERMINE_INTEREST_CHARGED_IN_A_SPECIFIC_PERIOD..........
-
-/**
- * Calculates the borrowing limit multiplier based on interest paid and savings.
- * @param {number} interestPaid - Total interest paid in the last 12 months.
- * @param {number} currentSavings - Current savings amount.
- * @returns {number} - The multiplier to apply to savings to get the borrowing limit.
- */
-export function getLimitMultiplier(interestPaid, currentSavings) {
-  if (currentSavings <= 0) return CONSTANTS.INTEREST_MULTIPLIER_RULES.minMultiplier;
-
-  const interestRatio = interestPaid / currentSavings;
-
-  // If borrower paid little interest, they get the max multiplier
-  if (interestRatio <= CONSTANTS.INTEREST_MULTIPLIER_RULES.minInterestRatio) return CONSTANTS.INTEREST_MULTIPLIER_RULES.maxMultiplier;
-
-  // If borrower paid a lot of interest, they get the min multiplier
-  if (interestRatio >= CONSTANTS.INTEREST_MULTIPLIER_RULES.maxInterestRatio) return CONSTANTS.INTEREST_MULTIPLIER_RULES.minMultiplier;
-
-  // Linearly interpolate multiplier between max and min
-  const ratioRange = CONSTANTS.INTEREST_MULTIPLIER_RULES.maxInterestRatio - CONSTANTS.INTEREST_MULTIPLIER_RULES.minInterestRatio;
-  const multiplierRange = CONSTANTS.INTEREST_MULTIPLIER_RULES.maxMultiplier - CONSTANTS.INTEREST_MULTIPLIER_RULES.minMultiplier;
-  const position = (CONSTANTS.INTEREST_MULTIPLIER_RULES.maxInterestRatio - interestRatio) / ratioRange;
-
-  return Math.round(100 * (CONSTANTS.INTEREST_MULTIPLIER_RULES.minMultiplier + (multiplierRange * position))) / 100;
-}
-
-/**
- * Calculates the initial financial metrics for a new standard loan request.
- * Encapsulates the logic for total rate, actual interest, and installment.
- * @param {number} loanAmount - The requested loan amount.
- * @param {number} loanDuration - The loan duration in months.
- * @param {number} borrowerPoints - The borrower's current points.
- * @returns {object} An object containing totalRate, pointsSpent, actualInterest, installmentAmount.
- */
-export function calculateStandardLoanRequestMetrics(loanAmount, loanDuration, borrowerPoints) {
-  const totalRate = CONSTANTS.MONTHLY_LENDING_RATE * loanDuration;
-  const { pointsSpent } = calculateLoanPointsNeeded(loanAmount, loanDuration, borrowerPoints, totalRate);
-  const actualInterest = (totalRate * loanAmount) - (pointsSpent * CONSTANTS.POINTS_VALUE_PER_UNIT);
-  const installmentAmount = Math.round((loanAmount + actualInterest) / loanDuration);
-
-  return { totalRate, pointsSpent, actualInterest, installmentAmount };
-}
-
-/**
- * Calculates the points needed and points spent for a loan based on its duration and amount.
- * @param {number} loanAmount - The requested loan amount.
- * @param {number} loanDuration - The loan duration in months.
- * @param {number} borrowerPoints - The borrower's current available points.
- * @param {number} totalRate - The calculated total interest rate for the loan.
- * @returns {object} An object containing pointsNeeded and pointsSpent.
- */
-export function calculateLoanPointsNeeded(loanAmount, loanDuration, borrowerPoints, totalRate) {
-
-  let pointsNeeded;
-
-  // points needed based on loan duration
-  if ((loanDuration / 12) < 1.5) {
-    pointsNeeded = Math.max(0, (totalRate - (CONSTANTS.MONTHLY_LENDING_RATE * 6))) * loanAmount / CONSTANTS.POINTS_VALUE_PER_UNIT;
-  } else {
-    pointsNeeded = (0.12 * loanAmount / CONSTANTS.POINTS_VALUE_PER_UNIT) +
-      ((loanDuration - 18) * CONSTANTS.MONTHLY_LENDING_RATE * loanAmount / CONSTANTS.POINTS_VALUE_PER_UNIT);
-  }
-
-  // Determine actual points spent, limited by available points
-  const pointsSpent = Math.min(pointsNeeded, borrowerPoints);
-
-  return { pointsNeeded, pointsSpent };
-}
-//.....................HELPER_FUNCTIONS_FOR_INITIATING_STANDARD_LOANS...................................
-//.............INITIATE_STD_LOAN
-
-//....................APPROVE_STD_LOAN
-/**
- * Approves a pending loan request and disburses funds.
- * @param {string} loanId - The ID of the loan to approve.
- * @param {object} approvedBy - The user approving the loan.
- * @param {Array<object>} sources - An array of objects { id: cashLocationId, amount: number } for disbursement.
- * @returns {Promise<object>} A promise that resolves to the updated loan document.
- * @throws {ErrorUtil.AppError} If loan not found, not pending, or disbursement fails.
- */
-async function approveStandardLoanRequest(loan, approvedBy, sources, borrowerUser) {
-
-const ops = sources.map(src =>
-{  const amount = src.amount == 0 ? 0 : -src.amount;
-  CashLocationServiceManager.addToCashLocation(src.id, amount)}
-);
-
-await Promise.all(ops);
-
-  // Use Loan.updateOne directly
-  const updatedLoanResult = await Loan.updateOne({ _id: loan._id }, {
-      status: "Ongoing",
-      approvedBy: { id: approvedBy.id, name: approvedBy.fullName },
-      date: DateUtil.getToday(),
-      sources: sources,
-      lastPaymentDate: DateUtil.getToday(),
-  });
-
-  await EmailServiceManager.sendEmailWithTemplate({
-    sender: "growthspring",
-    recipient: borrowerUser.email, 
-    subject: "Your Loan Request Was Approved!",
-    templateName: "loan-approved.ejs",
-    templateData: {
-      user_first_name: loan.borrower.name, 
-      amount: loan.amount,
-      duration: loan.duration,
-      installment: loan.installmentAmount
-    },
-    templatesPath: LOAN_TEMPLATES_PATH
-  });
-
-  return updatedLoanResult;
-}
-
-//....................APPROVE_STD_LOAN
-
-//............PROCESS_STD_LOAN_PYMT
-/**
- * Processes a loan payment, updating loan status, user points, and sending notifications.
- * This is a high-level orchestration function.
- * @param {string} loan - The loan being paid.
- * @param {number} paymentAmount - The amount paid.
- * @param {string} cashLocationId - The ID of the cash location where payment was received.
- * @param {object} currentUser - The user recording the payment.
- * @returns {Promise<object>} The updated loan document and a payment message.
- */
-async function processStandardLoanPayment(loan, borrowerUser, paymentAmount, cashLocationId, currentUser, paymentDate) {
-
-  Validator.required({ loan, borrowerUser, paymentAmount, cashLocationId, currentUser, paymentDate });
-
-  const formattedDate = paymentDate.toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric"
-  });
-
-  const {totalInterestDue, pointsInterestDue, totalInterest } = calculateCashInterestDueAmount(loan, paymentDate, borrowerUser.points);
-
-  // Distribute payment to principal and interest
-  const paymentDistribution = calculateStandardLoanPrincipalPaid(paymentAmount, totalInterestDue, loan.principalLeft);
-  let recordedPayment = paymentAmount;
-  if (paymentDistribution.excessAmount > 0) {
-    Validator.assert(paymentDistribution.excessAmount >= 0, "Excess amount cannot be negative.", Errors.InternalServerError); // Defensive
-    await handleExcessPayment(paymentDistribution.excessAmount, borrowerUser, cashLocationId, currentUser, paymentDate);
-    recordedPayment = paymentAmount - paymentDistribution.excessAmount;
-  }
-
-  // Record points consumption and update user balance
-  const pointsConsumed = calculatePointsConsumed(pointsInterestDue);
-  const loanId = loan._id.toString();
-  if (pointsConsumed > 0) { 
-    Validator.assert(pointsConsumed > 0, "Points consumed must be positive to redeem.", Errors.InternalServerError); // Defensive
-    await PointsServiceManager.redeemPoints(borrowerUser._id, pointsConsumed, 'Loan Interest', loanId);
-    await updateUserPointsBalance(borrowerUser._id, -pointsConsumed);
-  }
-
-  // Update loan properties based on payment distribution and points consumed
-  const pendingDebt = await updateLoanAfterPayment(loan, paymentDistribution, (loan.pointsSpent || 0) + pointsConsumed, paymentDate);
-
-  // Add the current payment to the loan's payments array
-  loan.payments.push({
-    amount: recordedPayment,
-    date: paymentDate,
-    location: cashLocationId,
-    updatedBy: { id: currentUser._id, name: currentUser.fullName }
-  });
-
-  // Add payment to cash location (inflow)
-  await CashLocationServiceManager.addToCashLocation(cashLocationId, paymentAmount);
-
-  if (pendingDebt === 0) {
-    loan.status = "Ended";
-  }
-
-  // Persist the updated loan document
-  const updatedLoanRecordResult = await DB.query(loan.save({ validateBeforeSave: false }));
-
-
-  // Send notification
-  let template = pendingDebt > 0 ? "loan-payment-confirmation.ejs" : "loan-cleared.ejs"; 
-
-  await EmailServiceManager.sendEmailWithTemplate({
-    sender: "growthspring",
-    recipient: borrowerUser.email,
-    subject: "Your Loan Payment Was Successful!",
-    templateName: template,
-    templateData: {
-      user_first_name: borrowerUser.displayName || borrowerUser.fullName, 
-      amount_paid: paymentAmount,
-      date: formattedDate,
-      outstanding_debt: pendingDebt
-    },
-    templatesPath: LOAN_TEMPLATES_PATH
-  });
-
-  return '';
-}
-
-//.....................HELPER_FUNCTIONS_FOR_STANDARD_LOAN_PAYMENTS...................................
-/**
- * Determines the payment distribution (how much goes to interest, how much to principal).
- * @param {number} paymentAmount - The total amount paid.
- * @param {number} totalInterestDue - The total calculated interest due.
- * @param {number} principalLeft - The remaining principal.
- * @returns {object} { interestPaid: number, principalPaid: number, excessAmount: number }
- */
-export function calculateStandardLoanPrincipalPaid(paymentAmount, totalInterestDue, principalLeft) {
-  let interestPaid = 0;
-  let principalPaid = 0;
-  let excessAmount = 0;
-
-  const totalOutstanding = principalLeft + totalInterestDue;
-
-  if (paymentAmount >= totalOutstanding) {
-    interestPaid = totalInterestDue;
-    principalPaid = principalLeft;
-    excessAmount = paymentAmount - totalOutstanding;
-  } else if (paymentAmount >= totalInterestDue) {
-    interestPaid = totalInterestDue;
-    principalPaid = paymentAmount - totalInterestDue;
-  } else {
-    interestPaid = paymentAmount;
-    principalPaid = (paymentAmount - totalInterestDue); 
-   }
-  return { interestPaid, principalPaid, excessAmount };
-}
-
-/**
- * Calculates the total unpaid/due interest on a loan.
- * @param {number} amount - The amount for which interest is calculated.
- * @param {Date} startDate - The date from which interest is calculated.
- * @param {Date} dueDate - The date up to which interest is calculated.
- * @returns {number} The total interest due.
- */
-function calculateTotalInterestDueAmount(payments, amount, lastPaymentDate, loanStartDate, dueDate) {
-  let totalMonthsDue = payments == 0 ? calculateTotalMonthsDue(loanStartDate, dueDate) : calculateTotalMonthsDue(loanStartDate, dueDate) - calculateTotalMonthsDue(loanStartDate, lastPaymentDate);
-  if (totalMonthsDue == 0 && payments == 0) {
-    totalMonthsDue = 1;
-  }
-  let totalAmount = amount * Math.pow((1 + CONSTANTS.MONTHLY_LENDING_RATE), totalMonthsDue);
-  return Math.max(0, totalAmount - amount);
-
-}
-
-/**
- * Calculates unpaid/due interest on a loan that must be cleared with cash/money (points cannot be used).
- * @param {object} loan - The loan document.
- * @param {Date} dueDate - The date up to which interest is calculated.
- * @param {number} availablePoints - The borrower's current available points.
- * @returns {number} The interest amount that must be paid with cash.
- */
-function calculateCashInterestDueAmount(loan, dueDate = DateUtil.getToday(), availablePoints) {
-  let totalInterestDue = calculateTotalInterestDueAmount(loan.payments.length, loan.principalLeft, loan.lastPaymentDate, loan.date, dueDate);
-  const pointsInterestDue = calculatePointsInterestDueAmount(loan, availablePoints, dueDate); 
-  totalInterestDue = Math.max(0, totalInterestDue - pointsInterestDue);
-  let totalInterest = totalInterestDue + loan.interestAmount;
-
-  return { totalInterestDue, totalInterest, pointsInterestDue }; 
-}
-
-/**
- * Calculates the number of points consumed if the interest is paid with points.
- * @param {number} pointsInterestDueAmount - The interest amount being paid by points.
- * @returns {number} The number of points required.
- */
-export function calculatePointsConsumed(pointsInterestDueAmount) {
-  return pointsInterestDueAmount / CONSTANTS.POINTS_VALUE_PER_UNIT;
-}
-
-/**
- * Calculates unpaid/due interest on a loan that can be cleared using available points.
- * @param {object} loan - The loan document.
- * @param {number} availablePoints - The borrower's current available points.
- * @param {Date} dueDate - The date up to which interest is calculated.
- * @returns {number} The interest amount that can be cleared by points.
- */
-function calculatePointsInterestDueAmount(loan, availablePoints, dueDate) {
-  const totalInterestDue = calculateTotalInterestDueAmount(loan.payments.length, loan.principalLeft, loan.lastPaymentDate, loan.date, dueDate);
-  let  totalMonthsDue = loan.payments.length == 0 ? calculateTotalMonthsDue(loan.date, dueDate) : calculateTotalMonthsDue(loan.date, dueDate) - calculateTotalMonthsDue(loan.date, loan.lastPaymentDate);
-  if (totalMonthsDue == 0 && loan.payments.length == 0) {
-    totalMonthsDue = 1;
-  }
-  const pointMonthsDue = calculatePointsMonthsDue(loan.date, loan.lastPaymentDate, dueDate);
-  let pointsInterestDue = 0;
-  if (totalMonthsDue > 0) {
-    pointsInterestDue = totalInterestDue * (pointMonthsDue / totalMonthsDue);
-  } else {
-    pointsInterestDue = 0;
-  }
-  pointsInterestDue = Math.min(pointsInterestDue, availablePoints * CONSTANTS.POINTS_VALUE_PER_UNIT);
-
-  return Math.max(0, pointsInterestDue);
-}
-
-/**
- * Calculates number of unpaid/due months whose interest can be cleared with points.
- * @param {Date} loanStartDate - The original loan start date.
- * @param {Date} lastPaymentDate - The date of the last payment.
- * @param {Date} currentDueDate - The current date for calculating due months.
- * @returns {number} The number of point-eligible months due.
- */
-function calculatePointsMonthsDue(loanStartDate, lastPaymentDate, currentDueDate) {
-  const totalPointMonthsAccrued = calculatePointMonthsAccrued(loanStartDate, currentDueDate);
-  const clearedPointMonths = calculatePointMonthsAccrued(loanStartDate, lastPaymentDate);
-  return Math.max(0, totalPointMonthsAccrued - clearedPointMonths);
-}
-
-/**
- * Adjusts a user's points balance.
- * @param {string} userId - ID of the user.
- * @param {number} pointsChange - Amount to change (positive for add, negative for deduct).
- */
-async function updateUserPointsBalance(userId, pointsChange) {
-  Validator.required({ userId, pointsChange });
-
-  if (pointsChange !== 0) {
-    await UserServiceManager.addPoints(userId, pointsChange );
-  }
-}
-
-/**
- * Updates the loan document based on payment distribution.
- * @param {object} loan - The loan document (to be mutated).
- * @param {object} paymentDistribution - Result from calculateStandardLoanPrincipalPaid.
- * @param {number} pointsSpentOnLoan - The total points spent on this loan so far.
- */
-export function updateLoanAfterPayment(loan, paymentDistribution, pointsSpentOnLoan, paymentDate) {
-  Validator.required({ loan, paymentDistribution, pointsSpentOnLoan, paymentDate });
-  const { interestPaid, principalPaid } = paymentDistribution;
-
-  let loanUnits = getDaysDifference(loan.lastPaymentDate, paymentDate) * loan.principalLeft;
-
-  loan.principalLeft -= principalPaid;
-  loan.interestAmount += interestPaid; 
-
-  // If loan is fully paid
-  if (loan.principalLeft <= 0 && loan.interestAmount <= 0) {
-    loan.principalLeft = 0;
-    loan.status = "Ended";
-    loan.duration = calculateTotalMonthsDue(loan.date, paymentDate);
-    loan.pointsSpent = pointsSpentOnLoan;
-    loan.units += loanUnits;
-  }
-  loan.lastPaymentDate = paymentDate;
-  return loan.principalLeft;
-}
-
-/**
- * Handles creation of deposit for excess loan payments.
- * @param {number} excessAmount - The amount of excess payment.
- * @param {object} borrowerUser - The borrower's user document.
- * @param {string} cashLocationId - The ID of the cash location.
- * @param {object} currentUser - The user recording the transaction.
- * @returns {Promise<string>} A message if a deposit was created.
- */
-async function handleExcessPayment(excessAmount, borrowerUser, cashLocationId, currentUser, paymentDate) {
-  Validator.required({ excessAmount, borrowerUser, cashLocationId, currentUser, paymentDate });
-  Validator.assert(excessAmount >= 0, "Excess amount must be non-negative.", Errors.InternalServerError);
-  Validator.assert(CONSTANTS.MIN_EXCESS_DEPOSIT_THRESHOLD !== undefined && CONSTANTS.MIN_EXCESS_DEPOSIT_THRESHOLD !== null,
-    "CONSTANTS.MIN_EXCESS_DEPOSIT_THRESHOLD is not defined.", Errors.InternalServerError );
- const cashDestination = await CashLocationServiceManager.getCashLocationById(cashLocationId);
-
-    const depositDocument = {
-      _id: uuidv4(),
-      depositor: { _id: borrowerUser._id.toString(), fullName: borrowerUser.fullName },
-      amount: excessAmount,
-      type: "Permanent",
-      cashLocation: { _id: cashLocationId.toString(), name: cashDestination.name },
-      source: "Excess Loan Payment",
-      date: paymentDate,
-      recordedBy: { _id: currentUser._id.toString(), fullName: currentUser.fullName }
+  return transaction(async (now) => {
+    const user = await borrower(data.borrowerId);
+    const l = {
+      ...data,
+      status: PENDING,
+      type: data.loanType,
+      latestDate: data.latestDate ?? data.earliestDate,
+      principalLeft: data.amount,
+      borrower: actor(user),
+      initiatedBy: actor(req.currentUser),
     };
-
-  if (excessAmount >= CONSTANTS.MIN_EXCESS_DEPOSIT_THRESHOLD) {
-    await DepositServiceManager.recordDeposit(depositDocument);
-    return '';
+    if (free(l)) {
+      Free.reservationFor({ loan: l, borrower: user, date: now });
+      Object.assign(l, {
+        rate: 0,
+        interestAmount: 0,
+        units: 0,
+        pointsSpent: 0,
+        installmentAmount: Math.round(l.amount / l.duration),
+      });
+    } else {
+      const terms = C.calculateLoanTerms(l, await borrowingPosition(user, now));
+      check(terms.eligible, "Insufficient available limit");
+      Object.assign(l, {
+        loanSystem: SYSTEM,
+        rulesVersion: terms.rulesVersion,
+        monthlyRate: terms.monthlyRate,
+      });
+    }
+    return present((await Loan.create(l)).toObject());
+  });
+}
+function confirmation(id, t) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        String(id),
+        t.rulesVersion,
+        t.amount,
+        t.duration,
+        t.monthlyRate,
+        t.totalInterest,
+        t.pointsRequired,
+      ]),
+    )
+    .digest("hex");
+}
+async function approveFlat(doc, user, now, accepted) {
+  const pos = await borrowingPosition(user, now, true);
+  const terms = C.calculateLoanTerms(doc, pos);
+  check(terms.eligible, "Insufficient available limit or points");
+  const token = confirmation(doc._id, terms);
+  const changed = doc.monthlyRate !== terms.monthlyRate || doc.rulesVersion !== CURRENT_VERSION;
+  if ((changed || accepted != null) && accepted !== token) {
+    return { requiresConfirmation: true, quote: terms, confirmationToken: token };
   }
-
-  return '';
-}
-//.....................HELPER_FUNCTIONS_FOR_STANDARD_LOAN_PAYMENTS...................................
-
-/**----------------------------------------TEMPORARY_LOANS---------------------------------------------------------------*/
-
-/**
- * Initiates a new free loan request.
- * @param {number} amount - The requested loan amount.
- * @param {number} duration - The loan duration in months.
- * @param {Date|string} earliestDate - The earliest possible disbursement date.
- * @param {Date|string} latestDate - The latest possible disbursement date.
- * @param {string} borrowerUser - The borrower.
- * @param {object} currentUser - The user initiating the request.
- * @returns {Promise<object>} A promise that resolves to the created loan document.
- * @throws {ErrorUtil.AppError} If required information is missing, borrower not found, or loan limit exceeded.
- */
-async function initiateFreeLoanRequest(
-  amount,
-  duration,
-  date,
-  borrowerUser,
-  currentUser,
-  comment
-) {
-
-  Validator.required({ amount, duration, date, currentUser });
- 
-  const { loanLimit, loanPeriodLimit } = calculateFreeLoanEligibility(borrowerUser, amount, duration);
-
-  Validator.assert(amount <= loanLimit,
-    `The Loan Limit of ${Math.round(loanLimit).toLocaleString('en-US')} has been exceeded!`,
-    Errors.AppError 
-  );
-
-  Validator.assert(duration <= loanPeriodLimit,
-    `The Loan Period of ${Math.round(loanPeriodLimit).toLocaleString('en-US')} has been exceeded!`,
-    Errors.AppError 
-  );
-
-  const loanUnits = duration * amount;
-
-  const createdLoan = await createAndPersistLoan({
-    amount,
-    duration,
-    date: date,
-    earliestDate : date,
-    latestDate: date,
-    borrowerUser,
-    currentUser,
-    rate: 0,
-    type: "Interest-Free",
-    loanUnits: loanUnits,
-    interestAmount: 0,
-    installmentAmount: 0,
-    pointsSpent: 0,
-    rateAfterDiscount: 0,
-    comment: comment
+  doc.set({
+    rulesVersion: CURRENT_VERSION,
+    monthlyRate: terms.monthlyRate,
+    pointsAtApproval: pos.points,
+    bonusAtApproval: pos.paymentBehaviorBonus,
+    availableLimitAtApproval: pos.availableLimit,
+    pointsSpent: terms.pointsRequired,
   });
-
-  return createdLoan;
+  await applyBenefits(user._id, { points: -terms.pointsRequired });
 }
-
-/**
- * Calculates the borrower's available Free-loan amount and period based on their past investment.
- * @param {object} user - The borrower's user document.
- * @param {number} requestedAmount - The requested loan amount (used for period calculation).
- * @param {number} requestedPeriod - The requested loan period (used for loan limit calculation).
- * @returns {object} An object containing loanLimit and loanPeriodLimit.
- */
-export function calculateFreeLoanEligibility(user, requestedAmount, requestedPeriod) {
-
-  Validator.required({ user, requestedAmount, requestedPeriod });
-  Validator.assert(user.temporaryInvestment?.amount !== undefined && user.temporaryInvestment?.units !== undefined,
-    "User temporary savings data is incomplete.", Errors.InternalServerError );
-
-  const totalDaysSinceDeposit = getDaysDifference(user.temporaryInvestment.unitsDate, DateUtil.getToday());
-
-  const loanPeriodLimit = requestedAmount > 0
-    ? Math.round((user.temporaryInvestment?.amount * totalDaysSinceDeposit + user.temporaryInvestment?.units) / requestedAmount)
-    : 0;
-
-  const loanLimit = requestedPeriod > 0
-    ? Math.round((user.temporaryInvestment?.amount * totalDaysSinceDeposit + user.temporaryInvestment?.units) / requestedPeriod)
-    : 0;
-  return { loanLimit, loanPeriodLimit };
-}
-
-/**
- * Approves a pending free loan request and disburses funds.
- * @param {string} loan - The loan to approve.
- * @param {object} approvedBy - The user approving the loan.
- * @param {Array<object>} sources - An array of objects { id: cashLocationId, amount: number } for disbursement.
- * @returns {Promise<object>} A promise that resolves to the updated loan document.
- * @throws {ErrorUtil.AppError} If loan not found, not pending, or disbursement fails.
- */
-async function approveFreeLoanRequest(loan, approvedBy, sources, borrowerUser) {
-  Validator.required({ loan, approvedBy, sources });
-  await Promise.all(
-      sources.map(source =>
-          CashLocationServiceManager.addToCashLocation(source.id, -source.amount)
-      )
+export async function approveLoan(loanId, approvedBy, sources, confirmationToken) {
+  const req = loanId?.loanId ? loanId : { loanId, approvedBy, sources, confirmationToken };
+  check(Array.isArray(req.sources) && req.sources.every((s) => s?.id), "Funding sources are required");
+  const funding = validate(
+    Input.funding,
+    req.sources.map((s) => ({ id: String(s.id), amount: s.amount })),
   );
-  await UserServiceManager.addTemporaryInvestmentUnits(loan.borrower.id, -loan.units);
-  
-  const updatedLoanResult = await Loan.updateOne({ _id: loan._id }, {
+  const result = await transaction(async (now) => {
+    const doc = await load(req.loanId);
+    check(doc.status === PENDING, "Only pending loans can be approved");
+    check(sum(funding, (s) => s.amount) === doc.amount, "Funding must equal principal");
+    const user = await borrower(doc.borrower.id);
+    if (isFlat(doc)) {
+      const revision = await approveFlat(doc, user, now, req.confirmationToken);
+      if (revision) return revision;
+    } else {
+      doc.lastPaymentDate = now;
+      doc.pointsSpent = 0;
+      if (free(doc)) {
+        const reservation = Free.reservationFor({ loan: doc, borrower: user, date: now });
+        await Host.updateUnits(user, reservation.availableUnits - reservation.requiredUnits, now);
+        doc.reservedUnits = reservation.requiredUnits;
+        doc.units = 0;
+      } else {
+        const pos = await borrowingPosition(user, now, true);
+        check(doc.amount <= pos.availableLimit, "Insufficient available limit");
+        await applyBenefits(user._id);
+      }
+    }
+    await Host.disburse(funding);
+    doc.set({
+      date: now,
+      approvedBy: actor(req.approvedBy),
+      sources: funding,
+      worthAtLoan: user.permanentInvestment.amount,
       status: "Ongoing",
-      approvedBy: { id: approvedBy.id, name: approvedBy.fullName },
-      date: DateUtil.getToday(),
-      units: 0,
-      sources: sources,
-      lastPaymentDate: DateUtil.getToday(),
+    });
+    await doc.save();
+    return { loan: present(doc.toObject()), user };
   });
-  
-  await EmailServiceManager.sendEmailWithTemplate({
-    sender: "growthspring",
-    recipient: borrowerUser.email, 
-    subject: "Your Loan Request Was Approved!",
-    templateName: "loan-approved.ejs",
-    templateData: {
-      user_first_name: loan.borrower.name, 
-      amount: loan.amount,
-      duration: loan.duration,
-      installment: loan.installmentAmount
-    },
-    templatesPath: LOAN_TEMPLATES_PATH
+  if (result.requiresConfirmation) return result;
+  await Host.notify(result);
+  return result.loan;
+}
+export async function cancelLoanRequest(id) {
+  return transaction(async () => {
+    const doc = await load(id?.loanId ?? id);
+    check(doc.status === PENDING, "Only pending loans can be cancelled");
+    doc.status = "Cancelled";
+    await doc.save();
+    return { msg: "Loan request cancelled successfully." };
   });
-
-  return updatedLoanResult;
 }
 
-/**
- * Records a new payment for a Free loan.
- * @param {string} loan - The loan.
- * @param {number} paymentAmount - The amount of the payment.
- * @param {Date|string} paymentDate - The date of the payment.
- * @param {string} cashLocationId - The ID of the cash location where the payment was made.
- * @param {object} currentUser - The user recording the payment.
- * @returns {Promise<object>} An object containing the new loan status and a message.
- * @throws {ErrorUtil.AppError} If loan not found, invalid payment date, or not an ongoing loan.
- */
-async function processFreeLoanPayment(
-  loan,
-  borrowerUser,
+function auditState(l) {
+  return {
+    payments: l.payments,
+    penalties: l.penalties,
+    settlement: l.settlement,
+    principalLeft: l.principalLeft,
+    status: l.status,
+  };
+}
+function recordedInputs(l) {
+  return l.payments.map((p) => ({ ...p, received: C.receipt(p) }));
+}
+// Approval terms never change. Reverse only the net difference in awards and penalties.
+async function rebuild(doc, inputs, user, admin, now, change) {
+  const previous = doc.toObject();
+  const updated = C.replay(previous, inputs);
+  await Host.reconcileCash(previous.payments, updated.payments, user, admin);
+  // A reopened loan cannot rely on savings from an excess just reversed.
+  const basis =
+    updated.status === "Ongoing" && previous.payments.some((p) => p.excessDeposit)
+      ? await member(user._id)
+      : user;
+  const { penalties, delta } = C.reassess(previous, updated, account(basis), now);
+  if (delta.points || delta.paymentBehaviorBonus) await applyBenefits(user._id, delta);
+  doc.set({
+    payments: updated.payments,
+    penalties: penalties.length ? penalties : undefined,
+    settlement: updated.settlement,
+    principalLeft: updated.principalLeft,
+    status: updated.status,
+  });
+  await doc.save();
+  if (change) {
+    await LoanActivity.create({
+      ...change,
+      loanId: doc._id,
+      performedBy: actor(admin),
+      previous: auditState(previous),
+      updated: auditState(doc.toObject()),
+    });
+  }
+}
+async function postOldPayment(doc, input, user, admin) {
+  const loan = doc.toObject();
+  check(
+    day(input.date) >= day(loan.lastPaymentDate ?? loan.date),
+    "Legacy payments require chronological posting",
+  );
+  const context = {
+    loan,
+    borrowerUser: user,
+    payment: { paymentDate: input.date, paymentAmount: input.received },
+  };
+  if (free(loan))
+    check(
+      Number.isFinite(loan.reservedUnits),
+      "Verify the original money-day reservation before posting",
+    );
+  const split = free(loan)
+    ? Free.calculateFreePayment(context)
+    : Legacy.calculateStandardPayment(context);
+  if (split.unitsSpent > 0) await Host.updateUnits(user, split.remainingSavingsUnits, input.date);
+  if (split.pointsSpent) await applyBenefits(user._id, { points: -split.pointsSpent });
+  const p = {
+    ...input,
+    amount: input.received - split.excessAmount,
+    principalPaid: split.principalPaid,
+    interestPaid: split.interestPaid,
+    pointsSpent: split.pointsSpent,
+    interestPaidByPoints: split.interestPaidByPoints,
+    interestAccrued: split.interestAccrued,
+    capitalizedInterest: split.capitalizedInterest,
+    balanceAfter: split.balanceAfter,
+    unitsSpent: split.unitsSpent,
+  };
+  if (split.excessAmount) p.excessDeposit = { amount: split.excessAmount };
+  await Host.reconcileCash([], [p], user, admin);
+  doc.payments.push(p);
+  doc.set({
+    principalLeft: split.balanceAfter,
+    interestAmount: (loan.interestAmount ?? 0) + split.interestPaid,
+    interestAccrued: (loan.interestAccrued ?? 0) + split.interestAccrued,
+    units: split.units,
+    pointsSpent: C.points3((loan.pointsSpent ?? 0) + split.pointsSpent),
+    lastPaymentDate: p.date,
+  });
+  if (split.balanceAfter === 0) doc.status = "Ended";
+  await doc.save();
+}
+function validDate(doc, date, now) {
+  check(day(date) >= day(doc.date), "Payment predates loan approval");
+  check(day(date) <= day(now) && date <= now, "Future payments are not allowed");
+}
+export async function processLoanPayment(
+  loanId,
   paymentAmount,
-  paymentDate, 
   cashLocationId,
   currentUser,
-  
+  paymentDate,
+  reference,
 ) {
-  Validator.required({ loan, borrowerUser, paymentAmount, paymentDate, cashLocationId, currentUser });
-
-  const parsedPaymentDate = new Date(paymentDate);
-  const formattedDate = parsedPaymentDate.toLocaleDateString("en-US", { 
-    month: "short",
-    day: "numeric",
-    year: "numeric"
+  const req = loanId?.loanId
+    ? loanId
+    : { loanId, paymentAmount, cashLocationId, currentUser, paymentDate, reference };
+  const data = validate(Input.payment, {
+    paymentAmount: req.paymentAmount,
+    cashLocationId: String(req.cashLocationId),
+    paymentDate: req.paymentDate,
+    reference: req.reference,
   });
-
-  Validator.assert(new Date(loan.date).getTime() <= parsedPaymentDate.getTime(),
-    "Payment date cannot be before the loan initiation date!",
-    Errors.AppError 
-  );
-
-  await calculateFreeLoanPrincipleLeft(loan, borrowerUser, paymentAmount, parsedPaymentDate); 
-
-  // Add payment to cash location (inflow)
-  await CashLocationServiceManager.addToCashLocation(cashLocationId, paymentAmount);
-
-  // Prepare new payment record for embedding
-  const newPaymentRecord = {
-    date: parsedPaymentDate,
-    amount: paymentAmount,
-    updatedBy: { id: currentUser.id, name: currentUser.fullName },
-    location: cashLocationId,
-  };
-
-  // Update loan document in DB (using the modified loan object properties)
-  const updatedLoanData = {
-    principalLeft: loan.principalLeft,
-    interestAmount: loan.interestAmount,
-    units: loan.units,
-    lastPaymentDate: parsedPaymentDate,
-    status: loan.status,
-    duration: loan.duration,
-    $push: { payments: newPaymentRecord },
-  };
-
-  await updateLoanRecord(loan._id, updatedLoanData);
-
-  let template = loan.principalLeft > 0 ? "loan-payment-confirmation.ejs" : "loan-cleared.ejs"; 
-
-  await EmailServiceManager.sendEmailWithTemplate({
-    sender: "growthspring",
-    recipient: borrowerUser.email,
-    subject: "Your Loan Payment Was Successful!",
-    templateName: template,
-    templateData: {
-      user_first_name: borrowerUser.displayName || borrowerUser.fullName, 
-      amount_paid: paymentAmount,
-      date: formattedDate,
-      outstanding_debt: loan.principalLeft
-    },
-    templatesPath: LOAN_TEMPLATES_PATH
+  const result = await transaction(async (now) => {
+    const doc = await load(req.loanId);
+    const l = doc.toObject();
+    if (data.reference) {
+      const existing = l.payments.find((p) => p.reference === data.reference);
+      if (existing) {
+        check(
+          C.receipt(existing) === data.paymentAmount &&
+            String(existing.location) === data.cashLocationId &&
+            +existing.date === +data.paymentDate,
+          "Transaction reference already used for a different payment",
+        );
+        return { duplicate: true, paid: existing };
+      }
+      check(
+        !(await LoanActivity.exists({ loanId: l._id, retiredReference: data.reference })),
+        "Transaction reference was reversed",
+      );
+    }
+    check(l.status === "Ongoing", "Only ongoing loans accept payments");
+    validDate(l, data.paymentDate, now);
+    const user = await borrower(l.borrower.id);
+    const input = {
+      _id: new mongoose.Types.ObjectId(),
+      date: data.paymentDate,
+      recordedAt: now,
+      location: objectId(data.cashLocationId),
+      received: data.paymentAmount,
+      reference: data.reference,
+      updatedBy: actor(req.currentUser),
+    };
+    if (isFlat(l)) {
+      const inputs = recordedInputs(l);
+      const backdated =
+        inputs.some((p) => C.paymentOrder(input, p) < 0) ||
+        (l.penalties ?? []).some((p) => day(p.recordedAt) >= day(input.date));
+      const change = backdated
+        ? { action: "Backdated payment", paymentId: input._id, reason: "Reallocation by effective date" }
+        : null;
+      await rebuild(doc, [...inputs, input], user, req.currentUser, now, change);
+    } else await postOldPayment(doc, input, user, req.currentUser);
+    const loan = doc.toObject();
+    const paid = loan.payments.find((p) => String(p._id) === String(input._id));
+    return {
+      loan,
+      user,
+      paid,
+      balance: isFlat(loan) ? C.calculateOutstandingDebt(loan) : loan.principalLeft,
+    };
   });
-
-  return '';
+  if (!result.duplicate) await Host.notify(result);
+  return result.paid;
 }
-
-/**
- * Applies the specific payment logic for Free Loans, considering principal, excess units, and cash interest.
- * This function updates the loan document's state based on the payment.
- *
- * @param {object} user - The borrower's user document.
- * @param {object} loan - The loan document (mutated by this function).
- * @param {number} paymentAmount - The amount of the payment.
- * @param {Date} parsedPaymentDate - The date of the payment.
- * @returns {string} A message indicating any specific outcome (e.g., loan ended).
- */
-async function calculateFreeLoanPrincipleLeft(user, loan, paymentAmount, parsedPaymentDate) {
-  Validator.required({ user, loan, paymentAmount, parsedPaymentDate });
-
-  const { currentLoanUnits, cashInterest, excessUnits, currentTempSavingsUnits } = await calculateFreeLoanOverdueMetrics(loan, user, parsedPaymentDate);
-
-  if (paymentAmount < loan.principalLeft) {
-    handlePartialPrincipalPayment(loan, paymentAmount);
-  } else if (excessUnits > 0 && cashInterest === 0) {
-    await handleExcessUnitsNoCashInterest(user, loan, currentTempSavingsUnits, excessUnits, parsedPaymentDate);
-  } else if (cashInterest > 0) {
-    await handleCashInterestPayment(user, loan, paymentAmount, cashInterest, parsedPaymentDate);
-  } else {
-    loan.principalLeft = 0;
-    loan.status = "Ended";
-    loan.duration = calculateTotalMonthsDue(loan.date, parsedPaymentDate);
-  }
-
-  loan.units = currentLoanUnits; 
-  loan.lastPaymentDate = parsedPaymentDate;
-
-  return '';
+async function correct(loanId, paymentId, patch, admin, remove) {
+  return transaction(async (now) => {
+    const doc = await load(loanId);
+    check(
+      isFlat(doc) && ["Ended", "Ongoing"].includes(doc.status),
+      "Only new Standard payments have a complete replay history",
+    );
+    const inputs = recordedInputs(doc.toObject());
+    const index = inputs.findIndex((p) => String(p._id) === String(paymentId));
+    check(index >= 0, "Unknown payment");
+    const p = inputs[index];
+    check(typeof patch.reason === "string" && patch.reason.trim(), "Correction reason is required");
+    if (remove) inputs.splice(index, 1);
+    else {
+      const data = validate(Input.correction, patch);
+      p.received = data.paymentAmount ?? p.received;
+      p.date = data.paymentDate ?? p.date;
+      p.location = objectId(data.cashLocationId ?? p.location);
+      validDate(doc, p.date, now);
+    }
+    await rebuild(doc, inputs, await borrower(doc.borrower.id), admin, now, {
+      paymentId: p._id,
+      action: remove ? "Payment reversed" : "Payment corrected",
+      reason: patch.reason.trim(),
+      retiredReference: remove ? p.reference : undefined,
+    });
+    return present(doc.toObject());
+  });
 }
+export const updateLoanPayment = (id, paymentId, patch, admin) =>
+  correct(id, paymentId, patch, admin, false);
+export const deleteLoanPayment = (id, paymentId, reason, admin) =>
+  correct(id, paymentId, { reason }, admin, true);
 
-
-/**
- * Calculates due interest and current units for a free loan, considering over-duration charges.
- * This function determines the current 'unit' value of the loan and any 'cash interest'
- * that accrues if the loan extends beyond the borrower's temporary savings/units.
- *
- * @param {object} loan - The loan document.
- * @param {object} user - The borrower's user document, containing temporaryInvestment?.amount and temporaryInvestment?.units.
- * @param {Date} parsedPaymentDate - The date of the current payment/calculation.
- * @returns {object} An object containing currentLoanUnits, excessUnits, cashInterest, and cashUnits.
- */
-async function calculateFreeLoanOverdueMetrics(loan, user, parsedPaymentDate) {
-
-  Validator.required({ loan, user, parsedPaymentDate });
- 
-  const totalDaysSinceDeposit = getDaysDifference(user.temporaryInvestment.unitsDate, parsedPaymentDate);
-
-  // Calculate current accumulated units based on elapsed time and principal left
-  const currentLoanUnits = getDaysDifference(loan.lastPaymentDate, parsedPaymentDate) * loan.principalLeft + (loan.units || 0);
-
-  // Determine units that exceed the original agreed loan 'value' (amount * duration)
-  const excessUnits = Math.max(0, currentLoanUnits - (loan.amount * loan.duration));
-
-  const currentTempSavingsUnits = user.temporaryInvestment.amount * totalDaysSinceDeposit + user.temporaryInvestment.units;
-  let cashInterest = 0;
-  let cashUnits = 0;
-
-  // If there are excess units AND these exceed the user's available temporary savings units
-  if (excessUnits > currentTempSavingsUnits) {
-    // Calculate the portion of excess units that must be covered by cash interest
-    cashUnits = excessUnits - (user.temporaryInvestment.amount * totalDaysSinceDeposit + user.temporaryInvestment.units);
-    cashInterest = (cashUnits / 30) * CONSTANTS.MONTHLY_LENDING_RATE;
-  }
-
-  return { currentLoanUnits, excessUnits, cashInterest, cashUnits, currentTempSavingsUnits };
+// Existing service and controller signatures. The multiplier helper is for legacy callers only.
+export const getLimitMultiplier = Legacy.getLimitMultiplier;
+export const calculatePointsConsumed = Legacy.calculatePointsConsumed;
+export const calculateTotalMonthsDue = (startDate, endDate) =>
+  Legacy.calculateTotalMonthsDue({ startDate, endDate });
+export const calculatePointMonthsAccrued = (loanStartDate, calculationEndDate) =>
+  Legacy.calculatePointMonthsAccrued({ loanStartDate, calculationEndDate });
+export const calculatePointsMonthsDue = (loanStartDate, lastPaymentDate, currentDueDate) =>
+  Legacy.calculatePointsMonthsDue({ loanStartDate, lastPaymentDate, currentDueDate });
+export const calculateStandardLoanPrincipalPaid = (paymentAmount, totalInterestDue, principalLeft) =>
+  Legacy.allocatePayment({ paymentAmount, totalInterestDue, principalLeft });
+export const calculateStandardLoanRequestMetrics = (loanAmount, loanDuration, borrowerPoints) =>
+  Legacy.calculateStandardLoanRequestMetrics({ loanAmount, loanDuration, borrowerPoints });
+export const calculateLoanPointsNeeded = (loanAmount, loanDuration, borrowerPoints) =>
+  Legacy.calculateLoanPointsNeeded({ loanAmount, loanDuration, borrowerPoints });
+export function calculateTotalInterestDueAmount(...args) {
+  if (args.length === 3)
+    return Legacy.calculateTotalInterestDueAmount({
+      amount: Number(args[0]),
+      loanStartDate: args[1],
+      dueDate: args[2],
+      payments: 0,
+    });
+  const [payments, amount, lastPaymentDate, loanStartDate, dueDate] = args;
+  return Legacy.calculateTotalInterestDueAmount({
+    payments: Array.isArray(payments) ? payments.length : payments,
+    amount,
+    lastPaymentDate,
+    loanStartDate,
+    dueDate,
+  });
 }
-
-/**
- * Handles the scenario where a free loan payment covers only a portion of the principal.
- * @param {object} loan - The loan document (mutated).
- * @param {number} paymentAmount - The amount paid.
- */
-function handlePartialPrincipalPayment(loan, paymentAmount) {
-  Validator.required({ loan, paymentAmount });
-  Validator.assert(paymentAmount >= 0, "Payment amount cannot be negative.", Errors.BadRequestError);
-  loan.principalLeft -= paymentAmount;
+export function calculateCashInterestDueAmount(loan, dueDate = new Date(), availablePoints = 0) {
+  if (loan?.loan) return calculateCashInterestDueAmount(loan.loan, loan.dueDate, loan.availablePoints);
+  assertSystem(loan);
+  if (!isFlat(loan) && !free(loan) && loan.status === "Ongoing")
+    return Legacy.calculateCashInterestDueAmount({ loan, dueDate, availablePoints });
+  const totalInterest = isFlat(loan) ? C.contractualInterest(loan) : (loan.interestAmount ?? 0);
+  const totalInterestDue =
+    isFlat(loan) &&
+    loan.date &&
+    ["Ongoing", "Ended"].includes(loan.status) &&
+    day(dueDate) >= day(loan.date)
+      ? totalInterest -
+        sum(
+          loan.payments.filter((p) => day(p.date) <= day(dueDate)),
+          C.interestPaid,
+        )
+      : 0;
+  return {
+    totalInterest,
+    totalInterestDue,
+    gross: totalInterestDue,
+    pointsNeeded: 0,
+    pointsSpent: 0,
+    pointsInterestDue: 0,
+  };
 }
-
-/**
- * Handles the scenario where a free loan has accrued excess units but no cash interest.
- * This implies the excess can be covered by the user's temporary investment units.
- * @param {object} user - The borrower's user document (mutated by service calls).
- * @param {object} loan - The loan document (mutated).
- * @param {number} currentTempSavingsUnits - The borrower's current temporary savings units.
- * @param {number} excessUnits - The units exceeding the original loan value.
- * @param {Date} parsedPaymentDate - The date of the current payment.
- */
-async function handleExcessUnitsNoCashInterest(user, loan, currentTempSavingsUnits, excessUnits, parsedPaymentDate) {
-  Validator.required({ user, loan, currentTempSavingsUnits, excessUnits, parsedPaymentDate });
-  const additionalUnits = currentTempSavingsUnits - excessUnits;
-
-  await UserServiceManager.addTemporaryInvestmentUnits(user._id, additionalUnits);
-  await UserServiceManager.setTemporaryInvestmentUnitsDate(user._id, parsedPaymentDate);
-
-  loan.principalLeft = 0;
-  loan.status = "Ended";
-  loan.duration = calculateTotalMonthsDue(loan.date, parsedPaymentDate);
+export const calculatePointsInterestDueAmount = (loan, points, date) =>
+  calculateCashInterestDueAmount(loan, date, points).pointsInterestDue;
+export function calculateFreeLoanEligibility(user, requestedAmount, requestedPeriod) {
+  const units = Free.savingsUnitsAt({ user, date: new Date() });
+  return {
+    loanPeriodLimit: requestedAmount > 0 ? Math.round(units / requestedAmount) : 0,
+    loanLimit: requestedPeriod > 0 ? Math.round(units / requestedPeriod) : 0,
+  };
 }
-
-/**
- * Handles the scenario where a free loan has accrued cash interest due to significant over-duration.
- * @param {object} user - The borrower's user document (mutated by service calls).
- * @param {object} loan - The loan document (mutated).
- * @param {number} paymentAmount - The amount paid.
- * @param {number} cashInterest - The calculated cash interest due.
- * @param {Date} parsedPaymentDate - The date of the current payment.
- */
-async function handleCashInterestPayment(user, loan, paymentAmount, cashInterest, parsedPaymentDate) {
-  Validator.required({ user, loan, paymentAmount, cashInterest, parsedPaymentDate });
-  Validator.assert(paymentAmount >= 0, "Payment amount cannot be negative.", Errors.BadRequestError);
-  Validator.assert(cashInterest >= 0, "Cash interest cannot be negative.", Errors.InternalServerError);
-
-  Validator.assert((paymentAmount - loan.principalLeft) >= cashInterest,
-    "Payment amount is insufficient to cover accrued cash interest and principal.",
-    Errors.AppError 
-  );
-
-  // If payment covers principal and cash interest
-  await UserServiceManager.addTemporaryInvestmentUnits(user._id, -user.temporaryInvestment?.units);
-  await UserServiceManager.setTemporaryInvestmentUnitsDate(user._id, parsedPaymentDate);
-
-  loan.principalLeft = 0;
-  loan.status = "Ended";
-  loan.interestAmount = cashInterest;
-  loan.duration = calculateTotalMonthsDue(loan.date, parsedPaymentDate);
-}
-
-
-export {
-  calculateTotalMonthsDue,
-  calculatePointMonthsAccrued,
-  initiateStandardLoanRequest,
-  approveStandardLoanRequest,
-  processStandardLoanPayment,
-  calculateTotalInterestDueAmount,
-  calculateCashInterestDueAmount,
-  calculatePointsInterestDueAmount,
-  calculatePointsMonthsDue,
-  updateUserPointsBalance,
-  handleExcessPayment,
-  initiateFreeLoanRequest,
-  approveFreeLoanRequest,
-  processFreeLoanPayment,
-  calculateFreeLoanPrincipleLeft,
-  calculateFreeLoanOverdueMetrics,
-  handlePartialPrincipalPayment,
-  handleExcessUnitsNoCashInterest,
-  handleCashInterestPayment,
-};
+export const calculateFreeLoanOverdueMetrics = (loan, user, paymentDate) =>
+  Free.calculateFreeLoanOverdueMetrics({ loan, user, paymentDate });
+export const calculateFreeLoanPrincipleLeft = (user, loan, paymentAmount, paymentDate) =>
+  Free.calculateFreePayment({ loan, borrowerUser: user, payment: { paymentAmount, paymentDate } })
+    .balanceAfter;
+export const calculateFreeLoanPrincipalLeft = calculateFreeLoanPrincipleLeft;
+export const getLoanEffectiveEndDate = (loan, currentCalculationDate) =>
+  loan.status === "Ended"
+    ? new Date(Math.min(+new Date(currentCalculationDate), +new Date(loan.lastPaymentDate)))
+    : currentCalculationDate;

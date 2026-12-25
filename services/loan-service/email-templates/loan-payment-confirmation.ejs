@@ -112,6 +112,7 @@
       <h3 class = "subject text-primary" >Loan Payment Confirmation</h3>
       <p class='mb-4'>
         We acknowledge receipt of your loan payment of  <span style="font-weight: bold">UGX  <%= amount_paid.toLocaleString() %> </span> made on <span style="font-weight: bold"> <%= date %>. </span>
+        <% if (excess) { %>UGX <%= excess.toLocaleString() %> was also credited to your savings.<% } %>
       </p>
       <p class="mb-4">
         Your outstanding debt is now <span style="font-weight: bold">UGX  <%= outstanding_debt.toLocaleString() %>. </span>

@@ -1,97 +1,91 @@
-import { v4 as uuid } from "uuid";
-import { faker } from "@faker-js/faker";
-import * as UserMocks from "../../user-service/__tests__/mocks.js";
-import * as CashLocationMocks from "../cash-location-service/__tests__/mocks.js";
-import mongoose from "mongoose";
-
-const MIN_DATE = "2023-01-01";
-const MAX_DATE = "2024-12-31";
-
-export function generateDBLoan(options = {}) {
-  const {
-    borrower,
-    initiatedBy,
-    approvedBy,
-    status = faker.helpers.arrayElement(["Pending Approval", "Ongoing", "Ended", "Cancelled"]),
-    type = faker.helpers.arrayElement(["Standard", "Interest-Free"]),
-  } = options;
-
-  const loanBorrower = borrower || UserMocks.generateDBUser();
-  const loanInitiatedBy = initiatedBy || UserMocks.generateDBUser();
-  const loanApprovedBy = approvedBy || (status !== "Pending Approval" ? UserMocks.generateDBUser() : {});
-
-  const amount = faker.number.int({ min: 1000, max: 1000000 });
-  const duration = faker.number.int({ min: 1, max: 36 });
-  const date = faker.date.between({ from: MIN_DATE, to: MAX_DATE });
-
-  const sources = Array.from({ length: faker.number.int({ min: 1, max: 3 }) }, () => {
-    const cashLocation = CashLocationMocks.generateInputCashLocation();
-    return {
-      id: new mongoose.Types.ObjectId(cashLocation._id),
-      name: cashLocation.name,
-      amount: faker.number.int({ min: 100, max: amount }),
-    };
-  });
-
-  const payments = Array.from({ length: faker.number.int({ min: 0, max: 5 }) }, () => {
-    const updatedBy = UserMocks.generateDBUser();
-    const location = CashLocationMocks.generateInputCashLocation();
-    return {
-      date: faker.date.between({ from: date, to: new Date() }),
-      amount: faker.number.int({ min: 100, max: 10000 }),
-      updatedBy: { id: updatedBy._id, name: updatedBy.fullName },
-      location: new mongoose.Types.ObjectId(location._id),
-    };
-  });
-
-  return {
-    _id: new mongoose.Types.ObjectId(),
-    duration,
-    rate: faker.number.float({ min: 0.01, max: 0.3, precision: 0.01 }),
-    earliestDate: faker.date.between({ from: MIN_DATE, to: MAX_DATE }),
-    latestDate: faker.date.between({ from: MIN_DATE, to: MAX_DATE }),
-    type,
-    status,
-    initiatedBy: { id: loanInitiatedBy._id, name: loanInitiatedBy.fullName },
-    approvedBy: loanApprovedBy.id ? { id: loanApprovedBy._id, name: loanApprovedBy.fullName } : {},
-    worthAtLoan: amount,
-    amount,
-    date,
-    borrower: { id: loanBorrower._id, name: loanBorrower.fullName },
-    pointsSpent: faker.number.int({ min: 0, max: 1000 }),
-    principalLeft: amount,
-    lastPaymentDate: date,
-    units: faker.number.int({ min: 0, max: 100000 }),
-    rateAfterDiscount: faker.number.float({ min: 0.01, max: 0.3, precision: 0.01 }),
-    discount: faker.number.int({ min: 0, max: 100 }),
-    pointsWorthBought: faker.number.int({ min: 0, max: 1000 }),
-    pointsAccrued: faker.number.int({ min: 0, max: 1000 }),
-    interestAccrued: faker.number.int({ min: 0, max: 10000 }),
-    interestAmount: faker.number.int({ min: 0, max: 10000 }),
-    installmentAmount: Math.round(amount / duration),
-    sources,
-    payments,
-  };
-}
-
-export function generateDBLoans(options = {}) {
-  const { numberOfLoans = 10, borrowers } = options;
-  let loanBorrowers = borrowers || UserMocks.generateDBUsers({ numberOfUsers: 5 });
-
-  const dbLoans = [];
-  let recordedLoanDates = new Set();
-
-  for (let i = 0; i < numberOfLoans; ) {
-    let borrower = faker.helpers.arrayElement(loanBorrowers);
-    let dbLoan = generateDBLoan({ borrower });
-    let dateIso = dbLoan.date.toISOString();
-    if (!recordedLoanDates.has(dateIso)) {
-      dbLoans.push(dbLoan);
-      recordedLoanDates.add(dateIso);
-      i++;
-    }
+// Integration harness builds only a temporary sibling application. It never connects to the host database.
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+export async function fixture() {
+  const folder = fileURLToPath(new URL("../", import.meta.url));
+  const root = path.resolve(folder, "../..");
+  const dir = await fs.mkdtemp(path.join(root, ".loan-tests-"));
+  const read = (file) => fs.readFile(path.join(root, file), "utf8");
+  async function write(file, content) {
+    const dest = path.join(dir, file);
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    await fs.writeFile(dest, content);
   }
-
-  return dbLoans;
+  const instructions = await read("services/loan-service/README.md");
+  const writer = (name) =>
+    instructions
+      .split("<!-- " + name + " -->")[1]
+      .split("```")[1]
+      .slice(2);
+  for (const file of [
+    "utils/db-util.js",
+    "utils/error-util.js",
+    "utils/http-response-util.js",
+    "utils/validator-util.js",
+    "src/config/constants.js",
+    "services/cash-location-service/service.js",
+    "services/cash-location-service/models.js",
+    "services/cash-location-service/schemas.js",
+    "services/user-service/schemas.js",
+  ]) {
+    await write(file, await read(file));
+  }
+  await fs.cp(folder, path.join(dir, "services/loan-service"), { recursive: true });
+  await write(
+    "middleware.js",
+    "export const requireUser=(req,res,next)=>next(), requireAdmin=requireUser;",
+  );
+  await write(
+    "services/email-service/service.js",
+    `
+    import ejs from 'ejs';
+    export const notices=[];
+    export async function sendEmailWithTemplate({templatesPath,templateName,templateData}){
+      notices.push(await ejs.renderFile(templatesPath+templateName,templateData));
+    }`,
+  );
+  await write(
+    "services/user-service/models.js",
+    (await read("services/user-service/models.js")).replace(
+      /const User\s*=\s*mongoose\.model\(/,
+      "userSchema.add({paymentBehaviorBonus:Number,loanPolicyRevision:Number});const User  = mongoose.model(",
+    ),
+  );
+  const user = await read("services/user-service/service.js");
+  const section = (start, end) =>
+    user.slice(
+      user.indexOf("export async function " + start + "("),
+      user.indexOf("export async function " + end + "("),
+    );
+  await write(
+    "services/user-service/service.js",
+    `
+    import {User} from './models.js';
+    import * as Schemas from './schemas.js';
+    import * as Validator from '../../utils/validator-util.js';
+    import * as DB from '../../utils/db-util.js';
+    import * as Errors from '../../utils/error-util.js';
+    ` +
+      section("getUserById", "getUserByEmail") +
+      section("updatePermanentInvestment", "deleteUser") +
+      writer("user-writer"),
+  );
+  await write(
+    "services/deposit-service/models.js",
+    (await read("services/deposit-service/models.js")).replace(
+      /pointsBefore:\s*\{\s*type: Number,\s*min: 0,/,
+      "rewardVersion:Number,pointsBefore:{type:Number,",
+    ),
+  );
+  await write(
+    "services/deposit-service/service.js",
+    `
+    import {Deposit,YearlyDeposit} from './models.js';
+    import * as Errors from '../../utils/error-util.js';
+    import * as UserServiceManager from '../user-service/service.js';
+    import * as CashLocationServiceManager from '../cash-location-service/service.js';
+  ` + writer("deposit-writer"),
+  );
+  return dir;
 }
-//npm test -- services/loan-service/tests/service.test.js

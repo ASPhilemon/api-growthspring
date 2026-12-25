@@ -53,6 +53,8 @@ const userSchema = new mongoose.Schema({
     type: investmentSubSchema,
     required: true
   },
+  paymentBehaviorBonus: { type: Number, default: 0 },
+  loanPolicyRevision: { type: Number, default: 0 },
   points: {
     type: Number,
     required: true
