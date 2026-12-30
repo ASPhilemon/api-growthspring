@@ -10,7 +10,26 @@ export function readRequest(input, defaultRate) {
   const startDate = input.startDate ?? endDate.slice(0, 4) + "-01-01";
   const start = calendarDay(startDate);
   requireValue(start < stop, "Start date must be on or before the end date.");
-  const sources = input.incomeSources ?? input.clubMonthlyEarnings;
+  let sources = input.incomeSources ?? input.clubMonthlyEarnings;
+  // Existing API callers can still submit a manual list of income sources.
+  const loanInterest = input.loanInterest;
+  if (loanInterest != null) {
+    requireValue(
+      Number.isSafeInteger(loanInterest.legacy) && Number.isSafeInteger(loanInterest.flat),
+      "Supply both loan interest subtotals.",
+    );
+    sources ??= [];
+    requireValue(Array.isArray(sources), "Supply a list of other income sources.");
+    requireValue(
+      !sources.some((s) => /^(?:(?:legacy|flat[- ]rate) )?loan interest(?: charged)?$/i.test(String(s?.name ?? s?.month ?? "").trim())),
+      "Loan interest is already included.",
+    );
+    sources = [
+      { name: "Legacy loan interest", amount: loanInterest.legacy },
+      { name: "Flat-rate loan interest", amount: loanInterest.flat },
+      ...sources,
+    ];
+  }
   const income = calculateIncome(sources, input.taxRate ?? defaultRate);
   const sortBy = input.sortBy ?? "units";
   const order = input.order ?? (sortBy === "name" ? "asc" : "desc");
@@ -19,7 +38,7 @@ export function readRequest(input, defaultRate) {
     "Unknown sortBy.",
   );
   requireValue(["asc", "desc"].includes(order), "Use asc or desc.");
-  return { start, stop, income, sortBy, order };
+  return { start, stop, income, sortBy, order, loanInterest };
 }
 
 export function buildPreview(request, members, deposits, openStart) {
@@ -35,6 +54,9 @@ export function buildPreview(request, members, deposits, openStart) {
     startDate: dateText(start),
     endDate: dateText(stop - 1),
     ...income,
+    ...(request.loanInterest && { loanInterest: {
+      legacy: request.loanInterest.legacy, flat: request.loanInterest.flat,
+    } }),
     totalUnits,
     members: rows,
   };

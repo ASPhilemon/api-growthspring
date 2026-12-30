@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import * as settings from "./settings.js";
-import { midnight, requireValue } from "./dates.js";
+import { getMonthlyLoanInterestReport } from "../loan-service/reports.js";
+import { dateText, midnight, requireValue } from "./dates.js";
 import { buildPreview } from "./preview.js";
 
 export function distributions() {
@@ -28,6 +29,21 @@ export async function loadPreview(request, session = null) {
     { session },
   );
   const openStart = state?.nextStart ?? settings.firstStartDate;
+
+  // Use the same loan snapshot as the distribution transaction. Refuse stale
+  // or member-filtered figures even if their combined total still matches.
+  if (request.loanInterest != null) {
+    const report = await getMonthlyLoanInterestReport({
+      periodStart: dateText(request.start),
+      periodEnd: dateText(request.stop - 1),
+    }, session);
+    requireValue(!report.review.length, "Review the loans flagged in Monthly interest.", 409);
+    requireValue(
+      report.totals.legacy === request.loanInterest.legacy && report.totals.flat === request.loanInterest.flat,
+      "Loan charges changed. Refresh income and preview again.",
+      409,
+    );
+  }
 
   const members = await User.find({}, "_id fullName permanentInvestment")
     .session(session)

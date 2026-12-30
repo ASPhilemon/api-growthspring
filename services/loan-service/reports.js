@@ -1,4 +1,6 @@
+import { monthlyPeriod, sumMonthlyInterest } from "./monthly-interest.js";
 import { Loan } from "./models.js";
+import { User } from "../user-service/models.js";
 import { rules, SYSTEM } from "./constants.js";
 import { objectId } from "./schemas.js";
 import * as C from "./calculations.js";
@@ -164,6 +166,23 @@ export async function getLoanInterestReport(options = {}) {
   }
   return { ...window, totals, rows, excluded };
 }
+export async function getMonthlyLoanInterestReport({ periodStart, periodEnd, userId }, session = null) {
+  const months = monthlyPeriod(periodStart, periodEnd);
+  // Earlier approvals can still generate charges in this window. There is no
+  // lower bound on issue date. Closed loans are checked against settlement.
+  const before = { $lt: plusDays(periodEnd, 1) };
+  const filter = {
+    type: "Standard", status: { $in: ["Ongoing", "Ended"] },
+    $or: [{ date: before }, { date: null, earliestDate: before }],
+  };
+  const id = userId ? objectId(userId) : null;
+  if (id) filter.$and = [{ $or: [{ "borrower.id": id }, { "borrower._id": id }] }];
+  const members = await User.find(id ? { _id: id } : {}).select("_id points").session(session).lean();
+  const points = new Map(members.map((m) => [String(m._id), m.points ?? 0]));
+  const loans = Loan.find(filter).sort({ date: 1, _id: 1 }).session(session).lean().cursor();
+  return sumMonthlyInterest(months, loans, { points });
+}
+
 export async function getAggregatedLoanInterestByPeriod(options = {}) {
   const { periodStart, periodEnd } = period(options);
   let total = 0;

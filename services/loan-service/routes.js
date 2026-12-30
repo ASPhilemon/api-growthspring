@@ -12,6 +12,7 @@ router.use(requireAdmin);
 router.get("/standard/position/:borrowerId", RouteController.position);
 router.get("/standard/quote/:borrowerId", RouteController.quote);
 router.get("/reports/portfolio", RouteController.report("getLoanPortfolioSummary"));
+router.get("/reports/monthly-interest", RouteController.report("getMonthlyLoanInterestReport"));
 router.get("/reports/interest", RouteController.report("getLoanInterestReport"));
 router.get("/reports/payments", RouteController.report("getLoanPaymentsReport"));
 router.get("/reports/performance", RouteController.report("getMembersLoanPerformance"));
