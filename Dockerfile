@@ -7,3 +7,4 @@ COPY package* .
 RUN npm install
 
 COPY . .
+

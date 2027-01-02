@@ -2,6 +2,8 @@ services:
   api:
     build:
       context: ./
+    env_file:
+      - .env
     environment:
       NODE_ENV: production
       MAILTRAP_SECRET: $MAILTRAP_SECRET
