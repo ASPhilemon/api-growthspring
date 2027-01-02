@@ -53,4 +53,5 @@ jobs:
             cd /home/ubuntu/apps/api-growthspring
             git switch main
             git pull
-            pm2 restart prod-api-growthspring
+            sudo docker compose --file prod-compose.yaml down
+            sudo docker compose --file prod-compose.yaml up --build -d
